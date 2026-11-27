@@ -90,10 +90,29 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     has_growth_reserve(sample_commit(now), bake)
 }
 
+/// `VICTORY_LOW_MEMORY=1`: the cheaper settings for a PC with 12 GB of video
+/// memory, each of which can still be set on its own. For now it forces the
+/// budgets of a smaller PC (as `VICTORY_RESIDENCY_LIMITED=1` does) when
+/// `VICTORY_RESIDENCY_LIMITED` is not set; this module's budgets are always
+/// on in foxhound, so unlike Belobug it needs no `VICTORY_RESIDENCY` gate.
+pub(crate) fn low_memory() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_LOW_MEMORY").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "low-memory mode (VICTORY_LOW_MEMORY=1): budgets of a smaller PC unless VICTORY_RESIDENCY_LIMITED is set"
+            );
+        }
+        on
+    })
+}
+
 /// The budgets of a smaller PC: with 32 GiB of RAM or less, or forced with
-/// `VICTORY_RESIDENCY_LIMITED=1` (`=0` forces them off). On a 48 GiB PC with
-/// a 12 GB RDNA2 card the driver still lost the device as the world streamed
-/// in until these were forced on (Belobug fix loop, iterations 17-18).
+/// `VICTORY_RESIDENCY_LIMITED=1` or [`low_memory`] (`VICTORY_RESIDENCY_LIMITED=0`
+/// forces them off). On a 48 GiB PC with a 12 GB RDNA2 card the driver still
+/// lost the device as the world streamed in until these were forced on
+/// (Belobug fix loop, iterations 17-18; foxhound fix loop, iterations 2-3).
 pub(crate) fn limited_host_ram() -> bool {
     static LIMITED: OnceLock<bool> = OnceLock::new();
     *LIMITED.get_or_init(|| {
@@ -101,7 +120,7 @@ pub(crate) fn limited_host_ram() -> bool {
         let limited = match forced.as_deref() {
             Some("1") => true,
             Some("0") => false,
-            _ => memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB),
+            _ => low_memory() || memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB),
         };
         if forced.is_some() {
             tracing::info!(limited, "host-memory budgets of a smaller PC (VICTORY_RESIDENCY_LIMITED)");
