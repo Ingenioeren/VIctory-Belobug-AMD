@@ -8097,7 +8097,12 @@ static FLUSH_SPLIT: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atom
 /// into parts on the threads again when it is 1 MiB or more,
 /// `Shadow::take_all`). Copied close to the range: the copying is the cost
 /// (memory speed); copied far under it: looking the range through is.
-static FLUSH_LONGEST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+///
+/// Then (diagnostics) nanoseconds changing protections
+/// (`crate::watch::protect_ns_here`): in those longest buffer pieces, and in
+/// all buffer pieces summed over the threads. Near the pieces' time: the
+/// guards' protection changes hold the flush.
+static FLUSH_LONGEST: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// Since the last frame-rate line, nanoseconds of the submitting thread
 /// around its submissions ([`Host::send_late`]): after one is sent, its
@@ -8159,7 +8164,7 @@ fn submit_split_line(frames: f64) {
     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
     let fs: [f64; 7] = std::array::from_fn(|i| FLUSH_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
-    let fl: [f64; 3] = std::array::from_fn(|i| FLUSH_LONGEST[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let fl: [f64; 5] = std::array::from_fn(|i| FLUSH_LONGEST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let all: f64 = [0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15].iter().map(|&i| ms[i]).sum();
     if all + after <= 0.0 {
         return;
@@ -8167,7 +8172,7 @@ fn submit_split_line(frames: f64) {
     tracing::info!(
         "preparing per frame, the submitting thread: {all:.1} ms in its submissions: {:.1} asking the write watch ({:.1} of them \
          finding what to ask), {:.1} putting the title's bytes under flights' writes, {:.1} in the lists' steps (refreshes {:.1} \
-         in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing, {:.0} on several threads; {:.1} finding those that copy nothing on this          thread, {:.1} asking the write watch ahead, {:.1} spread over the threads: their longest pieces {:.1}, {:.0} of          those a texture (the others: ranges of {:.2} MB, {:.2} MB copied, {:.1} of 1 MiB or more), pieces summed over the threads {:.1} of buffers and {:.1} of textures; {:.1} one at a time in {:.0} \
+         in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing, {:.0} on several threads; {:.1} finding those that copy nothing on this          thread, {:.1} asking the write watch ahead, {:.1} spread over the threads: their longest pieces {:.1}, {:.0} of          those a texture (the others: ranges of {:.2} MB, {:.2} MB copied, {:.1} of 1 MiB or more, {:.2} ms of them changing protections), pieces summed over the threads {:.1} of buffers ({:.2} of it changing protections) and {:.1} of textures; {:.1} one at a time in {:.0} \
          before shader writes; copies and fills {:.1}, the refreshes before copies among them), {:.1} snapshots, {:.1} for copies \
          in the card's memory, {:.1} sending the lists (VICTORY_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the \
          submission lock, {:.1} planning steps done on the card, {:.1} waiting for flights, {:.1} the heaps' records and what is \
@@ -8190,7 +8195,9 @@ fn submit_split_line(frames: f64) {
         fl[0] / 1e6,
         fl[1] / 1e6,
         fl[2],
+        fl[3] / 1e6,
         fs[4],
+        fl[4] / 1e6,
         fs[5],
         ms[9],
         ms[10] * 1e6,
@@ -8219,6 +8226,7 @@ fn submit_split_line(frames: f64) {
 fn split_line(frames: f64) {
     let e: Vec<f64> = crate::watch::early_asks().iter().map(|&n| n as f64 / frames).collect();
     let a: Vec<f64> = crate::watch::asks().iter().map(|&n| n as f64 / frames).collect();
+    let pk: Vec<f64> = crate::watch::protects().iter().map(|&n| n as f64 / frames).collect();
     let h: Vec<f64> = crate::draw::HEAP_SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
     let s: Vec<f64> = crate::shadow::send_stats().iter().map(|&n| n as f64 / frames).collect();
     if e[0] > 0.0 {
@@ -8251,6 +8259,24 @@ fn split_line(frames: f64) {
         s[1] / 1048576.0,
         s[2] / 1048576.0,
         s[3],
+    );
+    let per_call = |kind: usize| if pk[kind * 3] > 0.0 { pk[kind * 3 + 2] / pk[kind * 3] / 1e3 } else { 0.0 };
+    tracing::info!(
+        "protection changes per frame, all threads: guarding at askings {:.0} calls, {:.0} blocks, {:.2} ms ({:.1} us a call);          other views of their pages {:.0} calls, {:.2} ms ({:.1} us a call); opened for write faults {:.0}, {:.2} ms ({:.1} us a          call); given back write access {:.0} calls, {:.0} blocks, {:.2} ms ({:.1} us a call)",
+        pk[0],
+        pk[1],
+        pk[2] / 1e6,
+        per_call(0),
+        pk[3],
+        pk[5] / 1e6,
+        per_call(1),
+        pk[6],
+        pk[8] / 1e6,
+        per_call(2),
+        pk[9],
+        pk[10],
+        pk[11] / 1e6,
+        per_call(3),
     );
     tracing::info!(
         "the pass over the heap's views per frame: {:.1} ms looking at slots, {:.1} their copies' spans and refreshes, {:.1} textures; the \
@@ -8782,11 +8808,13 @@ impl Batch {
         // bit set for a texture (diagnostics of the spread, FLUSH_SPLIT).
         let longest = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let longest_in = longest.clone();
-        // Of the longest buffer piece: (its nanoseconds, range bytes, copied).
-        let long_range = std::sync::Arc::new(std::sync::Mutex::new((0u64, 0u64, 0u64)));
+        // Of the longest buffer piece: (its nanoseconds, range bytes, copied,
+        // nanoseconds changing protections).
+        let long_range = std::sync::Arc::new(std::sync::Mutex::new((0u64, 0u64, 0u64, 0u64)));
         let long_range_in = long_range.clone();
         crate::shadow::wide_each(spans.len() + due.len(), move |i| {
             let piece = std::time::Instant::now();
+            let protecting = crate::watch::protect_ns_here();
             // The textures first: they are the longer pieces.
             let mut range = None;
             let texture = match i.checked_sub(due.len()) {
@@ -8808,9 +8836,11 @@ impl Batch {
             };
             let ns = piece.elapsed().as_nanos() as u64;
             if let Some((bytes, copied)) = range {
+                let protected = crate::watch::protect_ns_here().saturating_sub(protecting);
+                FLUSH_LONGEST[4].fetch_add(protected, Ordering::Relaxed);
                 let mut long = long_range_in.lock().unwrap_or_else(|e| e.into_inner());
                 if ns > long.0 {
-                    *long = (ns, bytes, copied);
+                    *long = (ns, bytes, copied, protected);
                 }
             }
             FLUSH_SPLIT[if texture { 5 } else { 4 }].fetch_add(ns, Ordering::Relaxed);
@@ -8821,7 +8851,8 @@ impl Batch {
         FLUSH_SPLIT[3].fetch_add(longest >> 1, Ordering::Relaxed);
         FLUSH_SPLIT[6].fetch_add(longest & 1, Ordering::Relaxed);
         if longest & 1 == 0 {
-            let (_, bytes, copied) = *long_range.lock().unwrap_or_else(|e| e.into_inner());
+            let (_, bytes, copied, protected) = *long_range.lock().unwrap_or_else(|e| e.into_inner());
+            FLUSH_LONGEST[3].fetch_add(protected, Ordering::Relaxed);
             FLUSH_LONGEST[0].fetch_add(bytes, Ordering::Relaxed);
             FLUSH_LONGEST[1].fetch_add(copied, Ordering::Relaxed);
             FLUSH_LONGEST[2].fetch_add((bytes >= 1 << 20) as u64, Ordering::Relaxed);

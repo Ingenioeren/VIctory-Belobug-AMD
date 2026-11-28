@@ -1162,6 +1162,7 @@ fn open_unlocked(block: usize) -> bool {
     #[cfg(feature = "diagnostics")]
     {
         tally(8, at.elapsed().as_nanos() as u64);
+        protect_tally(2, 1, at.elapsed().as_nanos() as u64);
         if done {
             let ns = began.elapsed().as_nanos() as u64;
             FAULTS[3].fetch_add(1, Relaxed);
@@ -1457,6 +1458,47 @@ static ASKS: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::At
 #[cfg(feature = "diagnostics")]
 fn tally(what: usize, n: u64) {
     ASKS[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Since the last frame line, the protection changes by kind: (calls,
+/// blocks, nanoseconds) for guarding a range at an asking ([`protect_here`]),
+/// guarding another view of its pages ([`protect_alias`]), opening a block
+/// for a write fault without the lock ([`open_unlocked`]) and giving write
+/// access back under it ([`unguard`]). Which of these the 12 ms a frame of
+/// "changing protections" (all threads) is, and how long one call takes.
+#[cfg(feature = "diagnostics")]
+static PROTECTS: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// Nanoseconds this thread spent changing protections, ever
+    /// ([`protect_ns_here`]).
+    static PROTECT_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A protection change of `kind` (see [`PROTECTS`]) of `blocks` blocks.
+#[cfg(feature = "diagnostics")]
+fn protect_tally(kind: usize, blocks: u64, ns: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    PROTECTS[kind * 3].fetch_add(1, Relaxed);
+    PROTECTS[kind * 3 + 1].fetch_add(blocks, Relaxed);
+    PROTECTS[kind * 3 + 2].fetch_add(ns, Relaxed);
+    PROTECT_NS.with(|n| n.set(n.get() + ns));
+}
+
+/// [`PROTECTS`], taken.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn protects() -> [u64; 12] {
+    std::array::from_fn(|i| PROTECTS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Nanoseconds this thread has spent changing protections so far (0 without
+/// diagnostics): the difference around a piece of work is its share.
+pub(crate) fn protect_ns_here() -> u64 {
+    #[cfg(feature = "diagnostics")]
+    return PROTECT_NS.with(std::cell::Cell::get);
+    #[cfg(not(feature = "diagnostics"))]
+    0
 }
 
 /// [`ASKS`], taken.
@@ -2232,6 +2274,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
     {
         tally(5, 1);
         tally(8, started.elapsed().as_nanos() as u64);
+        protect_tally(1, 1, started.elapsed().as_nanos() as u64);
     }
     if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
         g.protected.insert(block);
@@ -2275,6 +2318,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
         {
             tally(5, (to - from) as u64);
             tally(8, started.elapsed().as_nanos() as u64);
+            protect_tally(0, (to - from) as u64, started.elapsed().as_nanos() as u64);
         }
         done
     };
@@ -2406,6 +2450,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
     #[cfg(feature = "diagnostics")]
     if !blocks.is_empty() {
         tally(8, started.elapsed().as_nanos() as u64);
+        protect_tally(3, blocks.len() as u64, started.elapsed().as_nanos() as u64);
     }
 }
 
