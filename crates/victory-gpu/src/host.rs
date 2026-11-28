@@ -3920,6 +3920,7 @@ fn late_line(frames: f64) {
         }
     }
     crate::land::log(frames);
+    crate::copytop::log(frames);
     if place::on() {
         let t: Vec<f64> = place::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
@@ -8731,6 +8732,9 @@ impl Batch {
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
         let us = started.elapsed().as_micros() as u64;
+        if crate::copytop::on() {
+            crate::copytop::count(shadow.span(), to - from, copied);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
