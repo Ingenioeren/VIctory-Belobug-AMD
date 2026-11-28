@@ -14,4 +14,5 @@ pre.5 merge on, SCORE = 150 s to end of a 5-minute run. Compare like with like.
 | 55 | 8ac9c23 | UPLOAD_RESIDENT=0 | >=320 s | 23.35 | - | 43.1 | 25.4 | - | 3.22 | ~23622 | n | crash amdxc64 CopyDescriptorsSimple, reverted |
 | 56 | bfb55b4 | upload buffer call-site counter | >=320 s | 23.82 | - | 42.4 | 25.8 | 10.54 / 24.7 | 2.27 | 24582 | y | 150 s-end: 21.64 |
 | 57 | 6ddc1d3 | SCRATCH_SPARE_MB=1024 | >=320 s | 23.24 | - | 43.2 | 25.2 | 10.36 / 24.6 | 2.63 | ~24.6k | y | 150 s-end: 21.37; no gain, dropped |
-| 58 | b8c84a1 | merge foxhound 0.2.0-pre.5 (card-step join on) | 150 s-end, 5 min | pending | - | | | | | | | new baseline |
+| 58 | b8c84a1 | merge foxhound 0.2.0-pre.5 (card-step join, TEXTURES_IN_PC on by default) | 150 s-end, 5 min | 19.81 | - | 51.7 | 27.6 | 11.18 / 26.9 | 5.76 | 25586 | y | new baseline; boat cutscene ran to ~285 s (A holds did not skip it), so the window is mostly cutscene (17-19 fps); play after 300 s 23.6-24.3 fps = pre-merge level; copying back 7.0 ms / 1.19 MB (not lower); list scratch chunks made 240k in 6 min (4x iter 56) |
+| 59 | 8f524fd | + SCRATCH_SPARE_MB=1024 on pre.5 | 150 s-end, 5 min | pending | - | | | | | | | |
