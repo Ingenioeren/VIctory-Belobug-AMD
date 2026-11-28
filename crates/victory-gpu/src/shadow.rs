@@ -32,6 +32,9 @@ pub(crate) struct Shadow {
     landings: Mutex<Vec<u64>>,
     /// Whether any is.
     landing: std::sync::atomic::AtomicBool,
+    /// Whether a refresh copied the buffer up once, for those left on the
+    /// card with `VICTORY_CARD_NO_REFRESH=1` ([`Shadow::update`]).
+    seeded: std::sync::atomic::AtomicBool,
     /// The bytes of `buffer`, once asked.
     width: std::sync::OnceLock<u64>,
     pub(crate) buffer: ID3D12Resource,
@@ -3368,6 +3371,7 @@ impl Shadow {
         Shadow {
             landings: Mutex::default(),
             landing: Default::default(),
+            seeded: Default::default(),
             width: Default::default(),
             buffer,
             data,
@@ -4121,6 +4125,13 @@ impl Shadow {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
+            return 0;
+        }
+        // Left on the card and not refreshed after its first: what shaders
+        // wrote there never lands, so a later refresh would only copy old
+        // title bytes over the card's.
+        if crate::land::no_refresh(self.span()) && self.seeded.swap(true, Ordering::Relaxed) {
+            crate::land::refresh_skipped(to - from);
             return 0;
         }
         let mut busy: Vec<(usize, usize)> = self

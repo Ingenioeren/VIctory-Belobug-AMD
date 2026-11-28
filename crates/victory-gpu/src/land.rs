@@ -118,6 +118,40 @@ fn card_list() -> &'static [(Option<u64>, u64)] {
     })
 }
 
+/// Whether a title buffer left on the card ([`card_only`]) is copied up
+/// from title memory only by its first refresh (`VICTORY_CARD_NO_REFRESH=1`,
+/// off by default: refreshed as any other). Such a buffer behind memory
+/// that is not write-watched (as the title's FidelityFX path's 20 MB one)
+/// is copied up whole at every refresh: ~38 MB a frame of ~61 MB, and, with
+/// its shaders' writes not landed, old title bytes over the card's (fix
+/// loop iteration 42, `VICTORY_COPY_TOP=1`).
+pub(crate) fn no_refresh(span: (u64, u64)) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_CARD_NO_REFRESH").is_some_and(|v| v == "1") && !card_list().is_empty();
+        if on {
+            tracing::info!("title buffers left on the card are copied up once only (VICTORY_CARD_NO_REFRESH=1)");
+        }
+        on
+    });
+    on && card_only(span)
+}
+
+/// Bytes of refreshes [`no_refresh`] left out, since the start.
+static SKIPPED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Notes a refresh of `bytes` left out by [`no_refresh`]; said now and then.
+pub(crate) fn refresh_skipped(bytes: usize) {
+    let n = SKIPPED[0].fetch_add(1, Ordering::Relaxed) + 1;
+    let total = SKIPPED[1].fetch_add(bytes as u64, Ordering::Relaxed) + bytes as u64;
+    if n == 1 || (n >= 1024 && n.is_power_of_two()) {
+        tracing::info!(
+            "refreshes of buffers left on the card left out (VICTORY_CARD_NO_REFRESH): {n}, {:.1} MB since the start",
+            total as f64 / 1e6
+        );
+    }
+}
+
 /// Whether what shaders write to the title buffer `span` (start, length)
 /// stays on the card ([`card_list`]).
 pub(crate) fn card_only((start, len): (u64, u64)) -> bool {
