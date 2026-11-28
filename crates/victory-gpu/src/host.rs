@@ -231,29 +231,6 @@ fn wait_resident() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_RESIDENT").is_none_or(|v| v != "0"))
 }
 
-/// Whether upload buffers too are made not resident and made resident by
-/// hand ([`resident`]; on by default, `VICTORY_UPLOAD_RESIDENT=0`: they are
-/// made resident with their creation). Upload heaps lie in the PC's memory,
-/// nothing of ours evicts them, and [`upload_buffer`](Host::upload_buffer)
-/// never waited for their mapping ([`mapped`]): the separate
-/// `MakeResident` is a paging call of its own for each of them. Run
-/// 20261128-145942 made 430417 upload buffers and spent 201.8 s in
-/// `MakeResident` (0.4 ms each, the longest 667 ms).
-fn upload_resident() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_UPLOAD_RESIDENT").is_none_or(|v| v != "0");
-        if !on {
-            tracing::info!("upload buffers are made resident with their creation, without MakeResident (VICTORY_UPLOAD_RESIDENT=0)");
-        }
-        on
-    })
-}
-
-/// Times, microseconds and the longest of the whole creation of upload
-/// buffers ([`Host::upload_buffer`]: creation, residency and mapping).
-static UPLOAD_MADE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-
 /// The flag memory is made with that [`resident`] waits for.
 pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
     if wait_resident() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
@@ -9481,14 +9458,12 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
-        let by_hand = upload_resident();
-        let started = std::time::Instant::now();
         // SAFETY: plain creation and mapping of an upload buffer.
         let made = unsafe {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    if by_hand { not_resident() } else { D3D12_HEAP_FLAG_NONE },
+                    not_resident(),
                     &desc,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     None,
@@ -9496,25 +9471,10 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    if by_hand {
-                        resident(&self.device, b)?;
-                    }
+                    resident(&self.device, b)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
-        let us = started.elapsed().as_micros() as u64;
-        UPLOAD_MADE[0].fetch_add(1, Ordering::Relaxed);
-        UPLOAD_MADE[1].fetch_add(us, Ordering::Relaxed);
-        UPLOAD_MADE[2].fetch_max(us, Ordering::Relaxed);
-        let n = UPLOAD_MADE[0].load(Ordering::Relaxed);
-        if n.is_multiple_of(5000) {
-            tracing::info!(
-                "upload buffers made (VICTORY_UPLOAD_RESIDENT={}), since the start: {n}, {:.1} ms creating, residency and mapping included, the longest {:.1} ms",
-                if by_hand { "1: MakeResident by hand" } else { "0: resident when made" },
-                UPLOAD_MADE[1].load(Ordering::Relaxed) as f64 / 1000.0,
-                UPLOAD_MADE[2].load(Ordering::Relaxed) as f64 / 1000.0
-            );
-        }
         #[cfg(feature = "diagnostics")]
         if made.is_ok()
             && let Some(b) = &buffer
