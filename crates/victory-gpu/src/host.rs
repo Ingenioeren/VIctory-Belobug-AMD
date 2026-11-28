@@ -2096,6 +2096,24 @@ impl<T> Spare<T> {
     }
 }
 
+/// The most bytes of spare scratch chunks kept: [`SPARE_KEPT`] with
+/// [`keep_freed`] on a PC with room, else [`SPARE_MOST`].
+/// `VICTORY_SCRATCH_SPARE_MB=N` sets it to N MiB instead: with
+/// `VICTORY_RESIDENCY_LIMITED` the 128 MiB cap freed chunks only to make
+/// them again, ~60000 upload buffers (48 GB, ~90 s of thread time) in ten
+/// minutes, nearly all the layer's (fixloop iteration 56). Trimmed under
+/// RAM pressure as before.
+fn spare_limit() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        if let Some(mb) = std::env::var("VICTORY_SCRATCH_SPARE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+            tracing::info!(mb, "spare scratch chunks kept up to (VICTORY_SCRATCH_SPARE_MB)");
+            return mb << 20;
+        }
+        if keep_freed() && !crate::residency::limited_host_ram() { SPARE_KEPT } else { SPARE_MOST }
+    })
+}
+
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
@@ -2131,11 +2149,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() {
-                    SPARE_KEPT
-                } else {
-                    SPARE_MOST
-                };
+                let limit = spare_limit();
                 spare.give(chunk, size, limit)
             } else {
                 Some(chunk)
