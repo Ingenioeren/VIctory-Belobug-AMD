@@ -489,14 +489,22 @@ pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
 
 /// Calls `f` with every number below `count`, on this thread and on threads
 /// kept for making descriptors (`VICTORY_VIEW_THREADS`, 4 with this one, 6 for records; 1:
-/// on this one alone). Those for `records`, the heaps' records copied as
+/// on this one alone; `VICTORY_HEAP_VIEW_THREADS` for the views' pool alone). Those for `records`, the heaps' records copied as
 /// bytes, are others than those for the views picked by index: submissions
 /// wait for the first, lists for the second, and each kept the other waiting.
 pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOLS: [OnceLock<&'static Pool>; 2] = [const { OnceLock::new() }; 2];
     POOLS[usize::from(records)]
         .get_or_init(|| {
-            let threads = std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if records { 6usize } else { 4 });
+            let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok());
+            // `VICTORY_HEAP_VIEW_THREADS` sizes the views' pool alone: its
+            // pass over the heap's views (16-18 ms a frame on 4 threads at
+            // 6-7k draws) is what lists wait for at their close.
+            let own = if records { None } else { number("VICTORY_HEAP_VIEW_THREADS") };
+            let threads = own.or_else(|| number("VICTORY_VIEW_THREADS")).unwrap_or(if records { 6usize } else { 4 });
+            if own.is_some() {
+                tracing::info!(threads, "threads for the pass over the heap's views (VICTORY_HEAP_VIEW_THREADS)");
+            }
             Pool::new(if records { "victory-records" } else { "victory-views" }, threads.clamp(1, 16))
         })
         .each(count, f);
