@@ -216,6 +216,31 @@ const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads,
 const BEHIND_PLACED_SAME_LIST: &str =
     "a copy at its place in a list writes what it reads, or reads or writes what it writes (in the copy's own list)";
 
+/// [`BEHIND_PLACED_SAME_LIST`] where the step in the copy's way is a fill.
+const BEHIND_PLACED_SAME_LIST_FILL: &str =
+    "a copy at its place in a list writes what it reads, or reads or writes what it writes (in the copy's own list, a fill)";
+
+/// Whether a submission refused for [`BEHIND_PLACED_SAME_LIST`] under `VICTORY_PLACED_ORDER=1` is
+/// planned again with the fills behind the copy reading where the copy takes its bytes from
+/// ([`read_behind_placed`]) - `VICTORY_PLACED_RETRY=1`; off: refused, it waits for the flights.
+///
+/// Unlike `VICTORY_PLACED_READS`, which redirected the fills of every submission and had its
+/// guard ([`placed_read_on_cpu`]) refuse 0.74 submissions a frame where 0.2 had been (Series S,
+/// RX 6750 XT, fix-loop iteration 14), this touches only submissions that are refused anyway:
+/// with `VICTORY_PLACED_ORDER=1` the 0.1 to 0.2 left a frame, all with the step in the copy's
+/// way in its own list (iteration 16), where no cut between lists helps.
+fn placed_retry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_RETRY"))
+}
+
+/// [`PLACED_READER`] for a submission planned again ([`placed_retry`]).
+const PLACED_RETRY_READER: &str =
+    "a step other than a fill done on the card reads what a copy at its place writes (VICTORY_PLACED_RETRY)";
+
+/// Submissions planned again and taken ([`placed_retry`]) since the last line.
+static RETRIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// [`BEHIND_PLACED`] with `VICTORY_PLACED_ORDER=1` where the step in the copy's way stands in a
 /// later list of the same submission: [`cut_for`] did not cut it there.
 const BEHIND_PLACED_NOT_CUT: &str =
@@ -818,11 +843,37 @@ impl Host {
             return Err(PLACED_READER);
         }
         let mut behind = None;
-        let chosen = match plan(&does, stage(), placed_order() || by_source, &mut behind) {
+        let mut planned = plan(&does, stage(), placed_order() || by_source, &mut behind);
+        let same_list = |behind: Option<(usize, usize)>| {
+            behind.is_some_and(|(p, i)| steps.get(p).map(|s| s.0) == steps.get(i).map(|s| s.0))
+        };
+        // The step in the copy's way stands in its own list: no cut helps. Fills there that read
+        // what the copy writes read it where the copy takes it from, and the plan is made again
+        // ([`placed_retry`]); only submissions that would be refused anyway get here.
+        if planned == Err(BEHIND_PLACED) && placed_order() && !by_source && placed_retry() && same_list(behind) {
+            let mut again = does.clone();
+            if read_behind_placed(&mut again, written) > 0 {
+                if placed_read_on_cpu(&again, written) {
+                    return Err(PLACED_RETRY_READER);
+                }
+                let mut behind_again = None;
+                let replanned = plan(&again, stage(), true, &mut behind_again);
+                if replanned != Err(BEHIND_PLACED) {
+                    RETRIED.fetch_add(1, Ordering::Relaxed);
+                    does = again;
+                }
+                (planned, behind) = (replanned, behind_again);
+            }
+        }
+        let chosen = match planned {
             Err(BEHIND_PLACED) if placed_order() => {
-                // Which case is left with the cut between lists in place.
+                // Which case is left with the cut between lists in place, and what kind of step
+                // stands in the copy's way.
                 return Err(match behind {
-                    Some((p, i)) if steps.get(p).map(|s| s.0) == steps.get(i).map(|s| s.0) => BEHIND_PLACED_SAME_LIST,
+                    Some((_, i)) if same_list(behind) => match does.get(i) {
+                        Some(Does::Fill { .. }) => BEHIND_PLACED_SAME_LIST_FILL,
+                        _ => BEHIND_PLACED_SAME_LIST,
+                    },
                     Some(_) => BEHIND_PLACED_NOT_CUT,
                     None => BEHIND_PLACED,
                 });
@@ -1061,6 +1112,10 @@ pub(super) fn log(frames: f64) {
     if placed_order() {
         let cuts = CUTS.swap(0, Ordering::Relaxed) as f64 / frames;
         tracing::info!("submissions cut behind a copy at its place, per frame (VICTORY_PLACED_ORDER): {cuts:.2}");
+        if placed_retry() {
+            let retried = RETRIED.swap(0, Ordering::Relaxed) as f64 / frames;
+            tracing::info!("submissions planned again and taken, per frame (VICTORY_PLACED_RETRY): {retried:.2}");
+        }
     }
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
