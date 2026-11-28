@@ -69,6 +69,63 @@ pub(crate) fn skip_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_SKIP").is_some_and(|v| v == "1"))
 }
 
+/// Whether the bytes landed are told per title buffer (`VICTORY_LAND_TOP=1`,
+/// off by default): which buffers the read-back's megabytes a frame are of.
+/// Asked when the title's FidelityFX upscale path read back ~23 MB a frame
+/// against ~1 MB with the title's own temporal pass (fix loop iteration 38).
+fn top_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_TOP").is_some_and(|v| v == "1"))
+}
+
+/// With [`top_on`]: per title buffer (start, bytes), the pieces landed, those
+/// with a new byte, and the bytes put, since the last frame-rate line.
+static TOP: Mutex<Option<std::collections::HashMap<(u64, u64), [u64; 3]>>> = Mutex::new(None);
+
+fn top_count(copy: *const crate::shadow::Shadow, new: bool, bytes: u64) {
+    if copy.is_null() || !top_on() {
+        return;
+    }
+    // SAFETY: a copy given to `piece` lives while its piece is landed.
+    let span = unsafe { (*copy).span() };
+    let mut top = TOP.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let e = top.get_or_insert_with(Default::default).entry(span).or_default();
+    e[0] += 1;
+    e[1] += u64::from(new);
+    e[2] += bytes;
+}
+
+/// The buffers most bytes were landed in, per frame.
+fn top_log(frames: f64) {
+    if !top_on() {
+        return;
+    }
+    let taken = TOP.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_default();
+    let all: u64 = taken.values().map(|e| e[2]).sum();
+    let mut v: Vec<_> = taken.into_iter().collect();
+    v.sort_by(|a, b| b.1[2].cmp(&a.1[2]).then(b.1[0].cmp(&a.1[0])));
+    let mb = |b: u64| b as f64 / frames / (1 << 20) as f64;
+    let list: Vec<String> = v
+        .iter()
+        .take(10)
+        .map(|((start, len), e)| {
+            format!(
+                "{start:#x}+{len:#x} ({:.1} MB): {:.2} MB put, {:.1} pieces, {:.1} with a new byte",
+                *len as f64 / (1 << 20) as f64,
+                mb(e[2]),
+                e[0] as f64 / frames,
+                e[1] as f64 / frames
+            )
+        })
+        .collect();
+    tracing::info!(
+        "landed per frame by title buffer (VICTORY_LAND_TOP=1): {:.2} MB put in {} buffers; the most: {}",
+        mb(all),
+        v.len(),
+        list.join("; ")
+    );
+}
+
 /// Since the last frame-rate line; microseconds first.
 pub(crate) mod stat {
     /// Which pieces to fetch; their list recorded and sent.
@@ -143,6 +200,7 @@ pub(crate) fn log(frames: f64) {
             u8::from(taken()),
         );
     }
+    top_log(frames);
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if s[stat::PIECES] == 0.0 && s[stat::REST] == 0.0 {
         return;
@@ -605,6 +663,7 @@ unsafe fn piece_at(
         });
         let Some(first) = differing.iter().position(|&d| d) else {
             for_pages(title, parts, |_, _| count(stat::PAGES, 1));
+            top_count(copy, false, 0);
             return 0;
         };
         let last = differing.iter().rposition(|&d| d).unwrap_or(first);
@@ -667,6 +726,7 @@ unsafe fn piece_at(
         let through = if missing == 0 { copy } else { std::ptr::null() };
         notes.landed.push((title / BLOCK, through));
     }
+    top_count(copy, new_pages > 0, dwords * 4);
     count(stat::NEW_PIECES, u64::from(new_pages > 0));
     count(stat::PAGES, pages);
     count(stat::NEW_PAGES, new_pages);
