@@ -211,6 +211,19 @@ fn placed_read_on_cpu(does: &[Does], written: &[(usize, usize)]) -> bool {
 /// Why [`plan`] refuses for [`place`].
 const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads, or reads or writes what it writes";
 
+/// [`BEHIND_PLACED`] as [`Host::card_steps`] counts it with `VICTORY_PLACED_ORDER=1`: the step in
+/// the copy's way stands in the copy's own list, so no cut between lists ([`cut_for`]) helps.
+const BEHIND_PLACED_SAME_LIST: &str =
+    "a copy at its place in a list writes what it reads, or reads or writes what it writes (in the copy's own list)";
+
+/// [`BEHIND_PLACED`] with `VICTORY_PLACED_ORDER=1` where the step in the copy's way stands in a
+/// later list of the same submission: [`cut_for`] did not cut it there.
+const BEHIND_PLACED_NOT_CUT: &str =
+    "a copy at its place in a list writes what it reads, or reads or writes what it writes (in a later list, not cut)";
+
+/// Submissions cut behind a copy at its place ([`cut_for`]) since the last line.
+static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The bytes of our buffer between reading and writing: what one submission
 /// may do this way (each place read once, however many fills take it).
 const BETWEEN: u64 = 4 << 20;
@@ -590,7 +603,11 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     let (placed, reader) = behind?;
     let place = |i: usize| runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[i].0);
     let cut = place(placed)? + 1;
-    (place(reader)? >= cut).then_some(cut)
+    let cut = (place(reader)? >= cut).then_some(cut);
+    if cut.is_some() {
+        CUTS.fetch_add(1, Ordering::Relaxed);
+    }
+    cut
 }
 
 /// Whether every page of `[from, to)` can be read (through the kernel:
@@ -800,7 +817,18 @@ impl Host {
         if by_source && placed_read_on_cpu(&does, written) {
             return Err(PLACED_READER);
         }
-        let chosen = plan(&does, stage(), placed_order() || by_source, &mut None)?;
+        let mut behind = None;
+        let chosen = match plan(&does, stage(), placed_order() || by_source, &mut behind) {
+            Err(BEHIND_PLACED) if placed_order() => {
+                // Which case is left with the cut between lists in place.
+                return Err(match behind {
+                    Some((p, i)) if steps.get(p).map(|s| s.0) == steps.get(i).map(|s| s.0) => BEHIND_PLACED_SAME_LIST,
+                    Some(_) => BEHIND_PLACED_NOT_CUT,
+                    None => BEHIND_PLACED,
+                });
+            }
+            chosen => chosen?,
+        };
         if chosen.is_empty() {
             return Ok(None);
         }
@@ -1029,6 +1057,10 @@ pub(super) fn log(frames: f64) {
     if !refusals.is_empty() {
         let all: Vec<String> = refusals.iter().map(|(why, n)| format!("{:.2} {why}", f64::from(*n) / frames)).collect();
         tracing::info!("submissions refused for the card's steps, per frame: {}", all.join("; "));
+    }
+    if placed_order() {
+        let cuts = CUTS.swap(0, Ordering::Relaxed) as f64 / frames;
+        tracing::info!("submissions cut behind a copy at its place, per frame (VICTORY_PLACED_ORDER): {cuts:.2}");
     }
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
