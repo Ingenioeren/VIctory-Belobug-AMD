@@ -8091,6 +8091,20 @@ static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::
 /// (more threads); both well under: waking and handing out the pieces.
 static FLUSH_SPLIT: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
+/// Whether a flush hands out its ranges to refresh longest first, after the
+/// textures (`VICTORY_REFRESH_LONG_FIRST=1`; off: in the order of their
+/// addresses).
+fn refresh_long_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_REFRESH_LONG_FIRST");
+        if on {
+            tracing::info!("a flush's ranges to refresh handed out longest first (VICTORY_REFRESH_LONG_FIRST)");
+        }
+        on
+    })
+}
+
 /// Since the last frame-rate line, nanoseconds of the submitting thread
 /// around its submissions ([`Host::send_late`]): after one is sent, its
 /// flight noted in the line, what settled meanwhile and the landed lists
@@ -8765,6 +8779,13 @@ impl Batch {
         let asked = std::time::Instant::now();
         FLUSH_SPLIT[1].fetch_add((asked - checked).as_nanos() as u64, Ordering::Relaxed);
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        // VICTORY_REFRESH_LONG_FIRST=1: the longest ranges handed out first
+        // (after the textures), so that no long one is taken last while the
+        // other threads are done (iteration 19: the longest piece 4.6 ms of
+        // the 6.4 ms spread a frame, the pieces summed 27 ms over 8 threads).
+        if refresh_long_first() {
+            spans.sort_by_key(|(_, from, to)| std::cmp::Reverse(*to - *from));
+        }
         // The longest piece, its nanoseconds shifted up one with its lowest
         // bit set for a texture (diagnostics of the spread, FLUSH_SPLIT).
         let longest = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
