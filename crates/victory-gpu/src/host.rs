@@ -9785,11 +9785,15 @@ impl Meter {
             );
             if crate::shadow::cards() {
                 let [checked, unchanged] = CARD_COMPARE_BYTES.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                // These counters are taken only at the five-second log gate,
+                // unlike `card` and `frames`, which cover the last meter tick.
+                // Use every presented frame since the previous counter reset.
+                let comparison_frames = self.copy_stats_frames as f64;
                 tracing::info!(
                     "completed card comparisons per frame: {:.2} MB checked, {:.2} MB in unchanged pieces \
                      (logical ranges, overlaps counted; excludes untested and diagnostic picked ranges)",
-                    checked as f64 / frames / 1e6,
-                    unchanged as f64 / frames / 1e6,
+                    checked as f64 / comparison_frames / 1e6,
+                    unchanged as f64 / comparison_frames / 1e6,
                 );
                 let per_frame = |i: usize| card[i] as f64 / frames;
                 tracing::info!(
