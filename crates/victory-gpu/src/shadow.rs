@@ -24,70 +24,6 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
-/// Opt-in diagnostics for free buffer ranges of at least 1 MiB. Counts,
-/// logical range bytes, copied bytes, then six elapsed stages, summed over
-/// all callers. The taking stage includes helper work and waits inside
-/// `take_all`; these are not exclusive CPU times or frame-time savings.
-#[cfg(feature = "diagnostics")]
-static REFRESH_TIMING: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
-
-#[cfg(feature = "diagnostics")]
-struct RefreshTiming {
-    at: Option<std::time::Instant>,
-    bytes: usize,
-    parts: [u64; 6],
-}
-
-#[cfg(feature = "diagnostics")]
-impl RefreshTiming {
-    fn new(bytes: usize) -> Self {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let enabled = bytes >= 1 << 20
-            && *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_TIMING"));
-        Self {
-            at: enabled.then(std::time::Instant::now),
-            bytes,
-            parts: [0; 6],
-        }
-    }
-
-    fn part(&mut self, stage: usize) {
-        if let Some(at) = self.at {
-            let now = std::time::Instant::now();
-            self.parts[stage] += (now - at).as_nanos() as u64;
-            self.at = Some(now);
-        }
-    }
-
-    fn finish(mut self, copied: usize) {
-        if self.at.is_none() {
-            return;
-        }
-        self.part(5);
-        let values = [1, self.bytes as u64, copied as u64].into_iter().chain(self.parts);
-        for (counter, value) in REFRESH_TIMING.iter().zip(values) {
-            counter.fetch_add(value, Ordering::Relaxed);
-        }
-    }
-}
-
-#[cfg(feature = "diagnostics")]
-pub(crate) fn refresh_timing_line(frames: f64) {
-    let n: [f64; 9] = std::array::from_fn(|i| REFRESH_TIMING[i].swap(0, Ordering::Relaxed) as f64 / frames);
-    if n[0] == 0.0 {
-        return;
-    }
-    let ms: [f64; 6] = std::array::from_fn(|i| n[i + 3] / 1e6);
-    let total: f64 = ms.iter().sum();
-    tracing::info!(
-        "large buffer refreshes per frame, all callers (VICTORY_REFRESH_TIMING=1, free ranges >=1 MiB): {:.1} ranges, \
-         {:.2} MB logical, {:.2} MB copied; {total:.3} ms elapsed summed: {:.3} querying writes, {:.3} waiting for copied \
-         pages' lock, {:.3} scanning pages, {:.3} refining written parts, {:.3} taking bytes (helpers and waits included), \
-         {:.3} finishing; overlapping logical ranges, not bus traffic",
-        n[0], n[1] / 1e6, n[2] / 1e6, ms[0], ms[1], ms[2], ms[3], ms[4], ms[5],
-    );
-}
-
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -4255,37 +4191,23 @@ impl Shadow {
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
-        #[cfg(feature = "diagnostics")]
-        let mut timing = RefreshTiming::new(to - from);
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
-                #[cfg(feature = "diagnostics")]
-                timing.part(0);
-                let copied = self.copy_stale(
-                    from,
-                    to,
-                    now,
-                    &written,
-                    #[cfg(feature = "diagnostics")]
-                    &mut timing,
-                );
+                let copied = self.copy_stale(from, to, now, &written);
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};
                     add(C::Checked, (to - from) as u64);
                     add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
-                    timing.finish(copied);
                 }
                 return copied;
             }
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
         }
-        #[cfg(feature = "diagnostics")]
-        timing.part(0);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
         #[cfg(feature = "diagnostics")]
@@ -4293,11 +4215,6 @@ impl Shadow {
         self.copy(from, to);
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
-        #[cfg(feature = "diagnostics")]
-        {
-            timing.part(4);
-            timing.finish(to - from);
-        }
         to - from
     }
 
@@ -4361,18 +4278,9 @@ impl Shadow {
     /// Copies the pages of `[from, to)` written after their last copy
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer.
-    fn copy_stale(
-        &self,
-        from: usize,
-        to: usize,
-        now: u64,
-        written: &[(usize, u64)],
-        #[cfg(feature = "diagnostics")] timing: &mut RefreshTiming,
-    ) -> usize {
+    fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        #[cfg(feature = "diagnostics")]
-        timing.part(1);
         let mut writes = written.iter().peekable();
         // Pages the range holds in part are never noted in `copied`, and
         // were copied again at every refresh of the range, written or not:
@@ -4421,14 +4329,8 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
-        #[cfg(feature = "diagnostics")]
-        timing.part(2);
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
-        #[cfg(feature = "diagnostics")]
-        timing.part(3);
         let bytes = self.take_all(runs);
-        #[cfg(feature = "diagnostics")]
-        timing.part(4);
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
