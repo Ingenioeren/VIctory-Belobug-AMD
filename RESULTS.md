@@ -1,0 +1,17 @@
+# fixloop/foxhound results (RX 6750 XT, Series S profile)
+
+Local only, not pushed. Rendered fps from the `victory_gpu::host` fps lines.
+Rows before iteration 57's merge used >=320 s of a 10-minute run; from the
+pre.5 merge on, SCORE = 150 s to end of a 5-minute run. Compare like with like.
+1% lows: not yet in the log (per-frame times needed; to add).
+
+| iter | commit | change / switch | window | rendered fps | 1% low | ms/frame | preparing ms | copies ms / MB | GPU ms | peak private MB | stable | notes |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 51 | 9aa6c75 | GUARD_REST=1000 | >=320 s | 20.50 | - | 56.8 | 31.8 | - | 2.38 | 24943 | y | rolled back to 2000 |
+| 52 | 9aa6c75 | GUARD_REST=2000 | >=320 s | 21.94 | - | 46.2 | 28.1 | - | 3.59 | 24740 | y | |
+| 53 | 990320b | VICTORY_HOST_LOAD=1 | >=320 s | 23.77 | - | 42.5 | 25.9 | - | 2.17 | 24866 | y | best set |
+| 54 | 5affcce | PROCESS_PRIORITY=above | >=320 s | 23.00 | - | 43.9 | 25.2 | - | 4.65 | 24656 | y | no gain, dropped |
+| 55 | 8ac9c23 | UPLOAD_RESIDENT=0 | >=320 s | 23.35 | - | 43.1 | 25.4 | - | 3.22 | ~23622 | n | crash amdxc64 CopyDescriptorsSimple, reverted |
+| 56 | bfb55b4 | upload buffer call-site counter | >=320 s | 23.82 | - | 42.4 | 25.8 | 10.54 / 24.7 | 2.27 | 24582 | y | 150 s-end: 21.64 |
+| 57 | 6ddc1d3 | SCRATCH_SPARE_MB=1024 | >=320 s | 23.24 | - | 43.2 | 25.2 | 10.36 / 24.6 | 2.63 | ~24.6k | y | 150 s-end: 21.37; no gain, dropped |
+| 58 | b8c84a1 | merge foxhound 0.2.0-pre.5 (card-step join on) | 150 s-end, 5 min | pending | - | | | | | | | new baseline |
