@@ -299,5 +299,16 @@ Before it, once: `victory upscaler-check --present` (below, line 1).
   on, the process may fail fast at its very end as the check did without its
   shutdown (exit code 0xC0000409): no fault of the run before it.
 
+`VICTORY_OWN_UPSCALER=1` selects the title's own temporal pass on Series S
+instead of its console FidelityFX upscaler. It is off by default and keeps
+the stock scene scale. This is an opt-in comparison for temporal ghosting;
+visual improvement still needs a moving-run capture. Leave DLSS,
+`VICTORY_FRAMEGEN`, `VICTORY_FSR_FRAMEGEN` and `VICTORY_FSR_PATH` off: their
+inputs come from FidelityFX dispatches, which this path bypasses. Conflicting
+requests are refused. The supported retail build's full hash and renderer
+selection signature are checked before patching, with a separate image cache.
+Ported from Coldtrain/VIctory-RDNA2-Relay2 d337f8f (`hooks.rs`), credited there
+to vitutu1/victory-perf and ZigZagBoi1/ScarlettPort (GPL-3.0-or-later).
+
 Credits: the FidelityFX description layouts and the image patch of the
 FidelityFX path are DexNom's (DexNom/VIctory, GPL-3.0-or-later).

@@ -87,6 +87,24 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
 /// FidelityFX path, 7).
 const RENDERER_SELECTION: u32 = 0x007e_9421;
 const STOCK_RENDERER_SELECTION: &str = "f0633abf37df17124108b1e37be64645bd4b2412b0524c2f89334f22bd948464";
+
+/// `VICTORY_OWN_UPSCALER=1`: keep renderer 6 (the title's temporal pass)
+/// instead of selecting FidelityFX on Series S. Ported from Coldtrain's
+/// VIctory-RDNA2-Relay2 d337f8f, hooks.rs OWN_UPSCALER (GPL-3.0-or-later;
+/// credited there to vitutu1/victory-perf and ZigZagBoi1/ScarlettPort).
+/// Check the full build hash and selection signature before changing only
+/// the conditional move. The stock scene scale and sizing stay intact.
+pub(super) fn prepare_own_upscaler(image: &mut PreparedImage) -> Result<()> {
+    ensure!(
+        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "the own upscaler is only known for the retail build {RETAIL_BUILD}"
+    );
+    let selection = field::<8>(image, RENDERER_SELECTION)?;
+    ensure!(same(selection, STOCK_RENDERER_SELECTION), "unexpected renderer selection");
+    selection[5..].copy_from_slice(&[0x0f, 0x1f, 0x00]);
+    Ok(())
+}
+
 /// The FidelityFX path's render size: the console check's result (Series S)
 /// is noted as the FidelityFX quality mode and picks the scaled branch
 /// (`movzx eax, al; mov [r14+0x90], eax; test al, al; jne`), whose scale
@@ -158,6 +176,31 @@ fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Inspect the user's local image only; never map or execute title code.
+    #[test]
+    fn own_upscaler_checks_the_build_and_changes_only_the_selection() {
+        let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let mut image = victory_loader::prepare(&bytes).unwrap();
+        let original = image.bytes.clone();
+        prepare_own_upscaler(&mut image).unwrap();
+        let at = image.info.rva_to_file_offset(RENDERER_SELECTION).unwrap() as usize + 5;
+        assert_eq!(&image.bytes[..at], &original[..at]);
+        assert_eq!(&image.bytes[at..at + 3], &[0x0f, 0x1f, 0x00]);
+        assert_eq!(&image.bytes[at + 3..], &original[at + 3..]);
+        let patched = image.bytes.clone();
+        // A previously changed selector must be refused without more writes.
+        assert!(prepare_own_upscaler(&mut image).is_err());
+        assert_eq!(image.bytes, patched);
+        // A different build must be refused even with an intact selector.
+        image.bytes = original.clone();
+        image.original_hash = blake3::hash(b"unsupported build");
+        assert!(prepare_own_upscaler(&mut image).is_err());
+        assert_eq!(image.bytes, original);
+    }
 
     /// With the retail executable named by `VICTORY_DISPLAY_PROFILE_TEST_IMAGE`
     /// (not part of the repository): the four fields hold what a 1440p

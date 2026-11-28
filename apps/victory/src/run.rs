@@ -126,11 +126,18 @@ pub fn run(
     // FidelityFX path, which DLSS takes over (`native_1440p::prepare_upscaler`).
     let mut asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
     asked.series_s = matches!(console, Console::SeriesS);
+    // The own temporal pass bypasses FidelityFX, so it cannot supply the
+    // depth/motion inputs used by DLSS or FSR frame generation here.
+    let own_upscaler = std::env::var_os("VICTORY_OWN_UPSCALER").is_some_and(|v| v == "1");
+    let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
+    anyhow::ensure!(
+        !own_upscaler || (!fsr_path && !asked.any() && !asked.fsr_framegen),
+        "VICTORY_OWN_UPSCALER=1 requires DLSS, frame generation and VICTORY_FSR_PATH off"
+    );
     let available = victory_hle::streamline::init(&asked);
     // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at VICTORY_DLSS_MODE's
     // scale with its own FidelityFX upscaling (no Streamline): DLSS's
     // comparison, and on Series X what that path alone looks like.
-    let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
     // (FSR 3 frame generation, `VICTORY_FSR_FRAMEGEN=1`, from trustno1-coder's
     // VIctory-NVIDIA: it reads the upscaling's inputs as DLSS Frame Generation
     // does, so the title renders through its FidelityFX path too.)
@@ -166,6 +173,10 @@ pub fn run(
     // patched image goes to a folder of its own, beside the stock one.
     let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
     let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
+    if own_upscaler {
+        native_1440p::prepare_own_upscaler(&mut prepared)?;
+        println!("upscaling      the title's own temporal pass (VICTORY_OWN_UPSCALER=1), FidelityFX bypassed");
+    }
     let images = if native_1440p {
         anyhow::ensure!(matches!(console, Console::SeriesX), "1440p output needs the Series X profile");
         if upscaler.is_some() && render_1080p {
@@ -209,6 +220,8 @@ pub fn run(
                 cfg.cache_subdir("images")?
             }
         }
+    } else if own_upscaler {
+        cfg.cache_subdir("images/own-upscaler")?
     } else {
         cfg.cache_subdir("images")?
     };
