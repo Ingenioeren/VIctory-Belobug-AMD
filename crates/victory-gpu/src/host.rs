@@ -8082,8 +8082,14 @@ static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::
 /// Since the last frame-rate line, nanoseconds inside the flushes of
 /// refreshes: finding on this thread those known to copy nothing, asking the
 /// write watch ahead, and the refreshes spread over the threads (with the
-/// textures due), for the split of "refreshes" on the frame-rate line.
-static FLUSH_SPLIT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// textures due), for the split of "refreshes" on the frame-rate line; then
+/// of the pieces spread: the longest piece of each flush summed, the
+/// buffers' pieces summed over the threads, the textures' pieces summed over
+/// the threads, and (a count) the flushes whose longest piece was a texture.
+/// Longest close to the spread time: one piece holds the flush up (cut it);
+/// summed close to the spread time times the threads: the threads are full
+/// (more threads); both well under: waking and handing out the pieces.
+static FLUSH_SPLIT: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
 /// Since the last frame-rate line, nanoseconds of the submitting thread
 /// around its submissions ([`Host::send_late`]): after one is sent, its
@@ -8144,7 +8150,7 @@ fn submit_split_line(frames: f64) {
     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
-    let fs: [f64; 3] = std::array::from_fn(|i| FLUSH_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+    let fs: [f64; 7] = std::array::from_fn(|i| FLUSH_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let all: f64 = [0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15].iter().map(|&i| ms[i]).sum();
     if all + after <= 0.0 {
         return;
@@ -8152,7 +8158,7 @@ fn submit_split_line(frames: f64) {
     tracing::info!(
         "preparing per frame, the submitting thread: {all:.1} ms in its submissions: {:.1} asking the write watch ({:.1} of them \
          finding what to ask), {:.1} putting the title's bytes under flights' writes, {:.1} in the lists' steps (refreshes {:.1} \
-         in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing, {:.0} on several threads; {:.1} finding those that copy nothing on this          thread, {:.1} asking the write watch ahead, {:.1} spread over the threads; {:.1} one at a time in {:.0} \
+         in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing, {:.0} on several threads; {:.1} finding those that copy nothing on this          thread, {:.1} asking the write watch ahead, {:.1} spread over the threads: their longest pieces {:.1}, {:.0} of          those a texture, pieces summed over the threads {:.1} of buffers and {:.1} of textures; {:.1} one at a time in {:.0} \
          before shader writes; copies and fills {:.1}, the refreshes before copies among them), {:.1} snapshots, {:.1} for copies \
          in the card's memory, {:.1} sending the lists (VICTORY_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the \
          submission lock, {:.1} planning steps done on the card, {:.1} waiting for flights, {:.1} the heaps' records and what is \
@@ -8170,6 +8176,10 @@ fn submit_split_line(frames: f64) {
         fs[0],
         fs[1],
         fs[2],
+        fs[3],
+        fs[6] * 1e6,
+        fs[4],
+        fs[5],
         ms[9],
         ms[10] * 1e6,
         ms[7],
@@ -8755,20 +8765,36 @@ impl Batch {
         let asked = std::time::Instant::now();
         FLUSH_SPLIT[1].fetch_add((asked - checked).as_nanos() as u64, Ordering::Relaxed);
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        // The longest piece, its nanoseconds shifted up one with its lowest
+        // bit set for a texture (diagnostics of the spread, FLUSH_SPLIT).
+        let longest = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let longest_in = longest.clone();
         crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+            let piece = std::time::Instant::now();
             // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
-                due[i].refresh();
-                return;
+            let texture = match i.checked_sub(due.len()) {
+                None => {
+                    due[i].refresh();
+                    true
+                }
+                Some(i) => {
+                    let (shadow, from, to) = &spans[i];
+                    if many && shadow.nothing_new(*from, *to - *from) {
+                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        Self::update(shadow, *from, *to);
+                    }
+                    false
+                }
             };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            Self::update(shadow, *from, *to);
+            let ns = piece.elapsed().as_nanos() as u64;
+            FLUSH_SPLIT[if texture { 5 } else { 4 }].fetch_add(ns, Ordering::Relaxed);
+            longest_in.fetch_max(ns << 1 | texture as u64, Ordering::Relaxed);
         });
         FLUSH_SPLIT[2].fetch_add(asked.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let longest = longest.load(Ordering::Relaxed);
+        FLUSH_SPLIT[3].fetch_add(longest >> 1, Ordering::Relaxed);
+        FLUSH_SPLIT[6].fetch_add(longest & 1, Ordering::Relaxed);
         if ahead {
             crate::watch::ask_ahead_done();
         }
