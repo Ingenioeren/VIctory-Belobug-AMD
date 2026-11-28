@@ -4915,11 +4915,20 @@ impl Host {
                     if upcheck::on() {
                         upcheck::declared(r.shadow.id(), r.span.from as usize, r.span.to as usize);
                     }
+                    let card_only = land::card_only(r.shadow.span());
                     for p in 0..r.span.pieces {
                         if fetched.binary_search(&(copy, r.span.first + p)).is_err() {
                             continue;
                         }
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                        if card_only {
+                            // Left on the card (`VICTORY_LAND_CARD`).
+                            if lo < hi {
+                                land::count(land::stat::CARD_KEPT, 1);
+                                land::count(land::stat::CARD_KEPT_BYTES, (hi - lo) as u64);
+                            }
+                            continue;
+                        }
                         if lo < hi && !seen.contains(&(copy, lo, hi)) {
                             let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
                             if fetch.as_ref().is_some_and(|f| f.had.holds(behind, key)) {

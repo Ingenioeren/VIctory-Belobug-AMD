@@ -78,6 +78,52 @@ fn top_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_TOP").is_some_and(|v| v == "1"))
 }
 
+/// Title buffers whose bytes shaders write are left on the card: not
+/// fetched, not landed in title memory (`VICTORY_LAND_CARD`, unset by
+/// default: every buffer lands). A comma-separated list of `start+len`
+/// (a buffer at that title address of that many bytes) or `+len` (any
+/// buffer of that many bytes), hexadecimal with `0x` or decimal, as
+/// `VICTORY_LAND_TOP=1` names them. For memory only shaders read (an
+/// upscaler's targets and history): the title's CPU never sees those bytes,
+/// and title memory unwritten by the CPU is not copied up over the card's.
+/// Asked when one 20 MB buffer of the title's FidelityFX path took ~19 of
+/// ~20 MB landed a frame (fix loop iteration 39).
+fn card_list() -> &'static [(Option<u64>, u64)] {
+    static LIST: OnceLock<Vec<(Option<u64>, u64)>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        let num = |t: &str| {
+            let t = t.trim();
+            match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                Some(h) => u64::from_str_radix(h, 16).ok(),
+                None => t.parse().ok(),
+            }
+        };
+        let list: Vec<(Option<u64>, u64)> = std::env::var("VICTORY_LAND_CARD")
+            .unwrap_or_default()
+            .split(',')
+            .filter(|e| !e.trim().is_empty())
+            .filter_map(|e| {
+                let (start, len) = e.split_once('+')?;
+                let len = num(len)?;
+                match start.trim() {
+                    "" => Some((None, len)),
+                    s => Some((Some(num(s)?), len)),
+                }
+            })
+            .collect();
+        if !list.is_empty() {
+            tracing::info!("title buffers left on the card, not landed (VICTORY_LAND_CARD): {list:x?}");
+        }
+        list
+    })
+}
+
+/// Whether what shaders write to the title buffer `span` (start, length)
+/// stays on the card ([`card_list`]).
+pub(crate) fn card_only((start, len): (u64, u64)) -> bool {
+    card_list().iter().any(|&(s, l)| l == len && s.is_none_or(|s| s == start))
+}
+
 /// With [`top_on`]: per title buffer (start, bytes), the pieces landed, those
 /// with a new byte, and the bytes put, since the last frame-rate line.
 static TOP: Mutex<Option<std::collections::HashMap<(u64, u64), [u64; 3]>>> = Mutex::new(None);
@@ -172,7 +218,10 @@ pub(crate) mod stat {
     pub(crate) const HAD_BYTES: usize = 24;
     /// Jobs.
     pub(crate) const JOBS: usize = 25;
-    pub(crate) const COUNT: usize = 26;
+    /// Pieces and bytes left on the card (`VICTORY_LAND_CARD`).
+    pub(crate) const CARD_KEPT: usize = 26;
+    pub(crate) const CARD_KEPT_BYTES: usize = 27;
+    pub(crate) const COUNT: usize = 28;
 }
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
@@ -251,6 +300,13 @@ pub(crate) fn log(frames: f64) {
         mb(s[stat::HAD_BYTES]),
         u8::from(skip_on()),
     );
+    if !card_list().is_empty() {
+        tracing::info!(
+            "left on the card per frame (VICTORY_LAND_CARD): {:.1} pieces, {:.2} MB not fetched nor landed",
+            s[stat::CARD_KEPT],
+            mb(s[stat::CARD_KEPT_BYTES]),
+        );
+    }
 }
 
 /// Threads kept for landing, and the work they are at.
