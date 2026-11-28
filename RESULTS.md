@@ -22,11 +22,33 @@ pre.5 merge on, SCORE = 150 s to end of a 5-minute run. Compare like with like.
 | 63 | bf10e0f | VICTORY_HEAP_VIEW_THREADS=8 (views pool 4 -> 8), test save | 150 s-end; actual 6.1 min | 14.55 (7,076 draws/frame) | - (min report 9.8) | 69.67 | 42.08 | 18.33 / 45.32 | 2.22 | 24137 | y | draw-normalised 16.08 vs 16.05 in 62: no throughput gain; heap-view slots 14.04 vs 16.83 ms, close wait 11.31 vs 12.90; textures 3.03 ms / 33.66 MB; copying back 12.00 ms / 0.87 MB; min free RAM 15134 MB; no new crash; 6.1 min exceeds requested 5; move=90 header alone is inconclusive (fl* jobs clamp movement to 150 s) |
 | 64 | 5877ab3 | required ten-minute heavy-save memory check; iteration 62 switches | 150 s-end, 10 min | 15.74 (6,054 draws/frame) | - (min report 12.3) | 64.15 | 38.53 | 16.97 / 42.77 | 2.83 | 24329 | y | world 39 s, time limit ~609 s; no new crash; early/late 7-8k-draw samples 13.93/14.20 fps; private RAM approaches plateau 24.3 GB, no sustained fps collapse; driver VRAM/nonlocal peaks unavailable |
 
-Next test: VICTORY_FSR_HUDLESS_RING=1, adapted from RAZDA4A-XEN
-453597e; dedicated three-slot RGBA8 Series S colour capture with SDK waits
-before reuse/resize, disabled by default. Enable FSR_FRAMEGEN and FSR_RESET,
-omit OWN_UPSCALER (the launcher rejects it with FG); retain other switches.
-This measures the FG path at the heavy save for the first time, so an on/off
-ring follow-up on that same path is needed to isolate its cost. Native fps
-remains the score. SDK FG-on present counts do not establish actual generated
-frames displayed. Boat-cutscene validation remains outstanding at this save.
+| 64 (ring harness) | d64f6bb | FSR_FRAMEGEN=1 + FSR_RESET=1 + FSR_HUDLESS_RING=1; OWN_UPSCALER omitted | 150 s-end, 5 min | 13.97 (6,831 draws/frame) | unavailable (min report 11.4) | 72.10 | 42.94 | 17.94 / 47.13 | 3.87 | 24580 | y | world 39.89 s, time limit 308.29 s; three-slot 1920x1080 ring ready; interval SDK counters total 3624 on/hudless, 998 off, zero prepare failures; counters are base presents, not generated/displayed FPS; two inspected captures indoors, no car/police/death visible; ring cost not isolated from changing upscale/FG path |
+| pending | cef8ad8 | Vice-Tay df01b38 + 44a942b, enabled by PR #374 (7706eb9 / merge 01482583); VICTORY_PLACED_FILL_REDIRECT=1 | next: 150 s-end, 5 min, test save | pending | unavailable | pending | pending | pending | pending | pending | pending | off by default; use iteration 62 settings (OWN_UPSCALER) for ON then same-build OFF; source identity, aliases, writes and untaken CPU readers checked |
+
+The runner reused iteration label 64 for the ring harness; its unique run is
+20261128-185858-foxhound-gpu-test. The preceding row labelled 64 is the earlier
+ten-minute memory check. This update scores the ring run and prepares read-through.
+
+The FG profile is 1.45 native fps below iteration 62 (15.42 at 6,663 draws),
+with a different draw mix and upscale path. Suspend the experimental FG settings
+for the required Vice-Tay A/B; no isolated ring win/regression is established.
+A matched ring-off FG control and boat-cutscene validation remain outstanding.
+No actual generated or displayed fps measurement is available.
+
+Vice-Tay PR #374 changes the launcher only; the runtime required for its measured
+22.60 -> 26.38 rendered fps is df01b38 and 44a942b. The earlier claim that our
+PLACED_READS/PLACED_RETRY is identical was incorrect: their planner pins the
+recorded source resource, rejects overwritten/aliased sources, and promotes
+compatible dependent fills. The port retains foxhound's coalesced readback layout
+and preserves the legacy planner when the new switch is absent or zero.
+Both workspaces declare GPL-3.0-or-later. No NVIDIA API, vendor gate or ReBAR
+requirement occurs in this GPU-to-GPU path. RX 6750 XT ReBAR/SAM state is UNKNOWN:
+this run contains no status line; successful GPU copies do not establish it.
+
+Local verification: 24 card-step tests passed, one existing process-isolated test
+ignored; includes 8,000 randomized redirect cases checked against sequential
+execution. Five read-through-filter tests passed (including the new alias test
+and an existing descriptor-table test). These are synthetic tests, not gameplay.
+Production diag build succeeded at cef8ad8.
+Next harness must test ON, then the identical build/settings with only
+VICTORY_PLACED_FILL_REDIRECT=0 for OFF. No game was launched by the agent.
