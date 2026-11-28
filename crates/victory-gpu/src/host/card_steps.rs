@@ -7,6 +7,10 @@ use std::sync::Arc;
 use super::*;
 use crate::shadow::Shadow;
 
+mod fill_redirect;
+
+pub(super) fn fill_redirect_enabled() -> bool { fill_redirect::enabled() }
+
 /// The stage (`VICTORY_CARD_STEPS`; off by default): `1` constant buffers
 /// of descriptor tables (`Step::Fill` with a slot of its own), `2` the
 /// title's buffer copies (`Step::Copy`) too, with the steps of the same
@@ -135,7 +139,7 @@ fn read_behind_placed(does: &mut [Does], written: &[(usize, usize)]) -> usize {
         .iter()
         .enumerate()
         .filter_map(|(i, d)| match *d {
-            Does::Placed { dst, src, len } => Some((i, (dst, dst + len), src)),
+            Does::Placed { dst, src, len, .. } => Some((i, (dst, dst + len), src)),
             _ => None,
         })
         .collect();
@@ -192,7 +196,7 @@ const PLACED_READER: &str = "a step other than a fill done on the card reads wha
 /// d1 and rel2b of 2026-11-27, not in v5q and v6q with the same switches).
 fn placed_read_on_cpu(does: &[Does], written: &[(usize, usize)]) -> bool {
     does.iter().enumerate().any(|(p, d)| {
-        let Does::Placed { dst, src, len } = *d else {
+        let Does::Placed { dst, src, len, .. } = *d else {
             return false;
         };
         if !touches(written, src, src + len) && !touches(written, dst, dst + len) {
@@ -447,7 +451,9 @@ enum Does {
     /// A refresh of a host copy (named by its address).
     Refresh { shadow: usize, from: usize, to: usize },
     /// A copy that its list does on the card ([`place`]).
-    Placed { dst: usize, src: usize, len: usize },
+    Placed { dst: usize, src: usize, len: usize, from_cpu: bool },
+    /// Shader writes, checked by the opt-in read-through planner.
+    GpuWrite { from: usize, to: usize },
     /// Anything, anywhere.
     Run,
 }
@@ -539,7 +545,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
     // of them: as it should after the steps ahead of it, but not after those
     // behind it that read or write its bytes.
     for (p, d) in does.iter().enumerate() {
-        if let Does::Placed { dst, src, len } = *d
+        if let Does::Placed { dst, src, len, .. } = *d
             && (touched(&read, (dst, dst + len)) || touched(&written, (dst, dst + len)) || touched(&written, (src, src + len)))
         {
             let (to, from) = ((dst, dst + len), (src, src + len));
@@ -681,7 +687,8 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     to: *at + *len,
                 },
                 Step::Run(_) => Does::Run,
-                Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
+                Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len, from_cpu: p.reads_upload() },
+                &Step::GpuWrite(_, address, len) if fill_redirect::enabled() && len > 0 => Does::GpuWrite { from: address, to: address + len },
                 Step::GpuWrite(..) | Step::Host(..) => continue,
             });
             steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
@@ -707,7 +714,12 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     blocked_by(&written, runs, false)?;
     let (does, steps) = does_of(&written, runs);
     let mut behind = None;
-    if plan(&does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
+    let refused = if fill_redirect::enabled() {
+        fill_redirect::choose(&does, &written, stage(), true, false, &mut behind).map(|_| ())
+    } else {
+        plan(&does, stage(), true, &mut behind).map(|_| ())
+    };
+    if refused != Err(BEHIND_PLACED) {
         return None;
     }
     let (placed, reader) = behind?;
@@ -848,6 +860,9 @@ static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 /// copy at its place ahead of them takes its bytes from ([`read_behind_placed`]).
 static DONE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// Successful GPU read-through fills since the last frame-rate line.
+static REDIRECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Since the last frame-rate line: copies into the buffer between (the spans
 /// of [`lay_out`]).
 static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -927,51 +942,59 @@ impl Host {
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (mut does, steps) = does_of(written, runs);
-        let by_source = placed_reads() && read_behind_placed(&mut does, written) > 0;
-        if by_source && placed_read_on_cpu(&does, written) {
-            return Err(PLACED_READER);
-        }
-        let mut behind = None;
-        let mut planned = plan(&does, stage(), placed_order() || by_source, &mut behind);
-        let same_list = |behind: Option<(usize, usize)>| {
-            behind.is_some_and(|(p, i)| steps.get(p).map(|s| s.0) == steps.get(i).map(|s| s.0))
-        };
-        // The step in the copy's way stands in its own list: no cut helps. Fills there that read
-        // what the copy writes read it where the copy takes it from, and the plan is made again
-        // ([`placed_retry`]); only submissions that would be refused anyway get here.
-        if planned == Err(BEHIND_PLACED) && placed_order() && !by_source && placed_retry() && same_list(behind) {
-            let mut again = does.clone();
-            if read_behind_placed(&mut again, written) > 0 {
-                if placed_read_on_cpu(&again, written) {
-                    return Err(PLACED_RETRY_READER);
-                }
-                let mut behind_again = None;
-                let replanned = plan(&again, stage(), true, &mut behind_again);
-                if replanned != Err(BEHIND_PLACED) {
-                    RETRIED.fetch_add(1, Ordering::Relaxed);
-                    does = again;
-                }
-                (planned, behind) = (replanned, behind_again);
+        let chosen = if fill_redirect::enabled() && placed_order() {
+            fill_redirect::choose(&does, written, stage(), true, true, &mut None)?
+        } else {
+            let by_source = placed_reads() && read_behind_placed(&mut does, written) > 0;
+            if by_source && placed_read_on_cpu(&does, written) {
+                return Err(PLACED_READER);
             }
-        }
-        let chosen = match planned {
-            Err(BEHIND_PLACED) if placed_order() => {
-                // Which case is left with the cut between lists in place, and what kind of step
-                // stands in the copy's way.
-                return Err(match behind {
-                    Some((_, i)) if same_list(behind) => match does.get(i) {
-                        Some(Does::Fill { .. }) => BEHIND_PLACED_SAME_LIST_FILL,
-                        _ => BEHIND_PLACED_SAME_LIST,
-                    },
-                    Some(_) => BEHIND_PLACED_NOT_CUT,
-                    None => BEHIND_PLACED,
-                });
+            let mut behind = None;
+            let mut planned = plan(&does, stage(), placed_order() || by_source, &mut behind);
+            let same_list = |behind: Option<(usize, usize)>| {
+                behind.is_some_and(|(p, i)| steps.get(p).map(|s| s.0) == steps.get(i).map(|s| s.0))
+            };
+            // The step in the copy's way stands in its own list: no cut helps. Fills there that read
+            // what the copy writes read it where the copy takes it from, and the plan is made again
+            // ([`placed_retry`]); only submissions that would be refused anyway get here.
+            if planned == Err(BEHIND_PLACED) && placed_order() && !by_source && placed_retry() && same_list(behind) {
+                let mut again = does.clone();
+                if read_behind_placed(&mut again, written) > 0 {
+                    if placed_read_on_cpu(&again, written) {
+                        return Err(PLACED_RETRY_READER);
+                    }
+                    let mut behind_again = None;
+                    let replanned = plan(&again, stage(), true, &mut behind_again);
+                    if replanned != Err(BEHIND_PLACED) {
+                        RETRIED.fetch_add(1, Ordering::Relaxed);
+                        does = again;
+                    }
+                    (planned, behind) = (replanned, behind_again);
+                }
             }
-            chosen => chosen?,
+            let chosen = match planned {
+                Err(BEHIND_PLACED) if placed_order() => {
+                    // Which case is left with the cut between lists in place, and what kind of step
+                    // stands in the copy's way.
+                    return Err(match behind {
+                        Some((_, i)) if same_list(behind) => match does.get(i) {
+                            Some(Does::Fill { .. }) => BEHIND_PLACED_SAME_LIST_FILL,
+                            _ => BEHIND_PLACED_SAME_LIST,
+                        },
+                        Some(_) => BEHIND_PLACED_NOT_CUT,
+                        None => BEHIND_PLACED,
+                    });
+                }
+                chosen => chosen?,
+            };
+            chosen.into_iter().map(|(index, level)| fill_redirect::Planned {
+                index, level, redirect: None,
+            }).collect()
         };
         if chosen.is_empty() {
             return Ok(None);
         }
+        let mapping = chosen.iter().any(|p| p.redirect.is_some()).then(crate::watch::changes);
         spent.next("steps on the card: what holds their bytes");
         let mut writers = {
             let line = line();
@@ -995,7 +1018,7 @@ impl Host {
         // is looked for once, as long as no copy is added to the writers.
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
         let mut room = HashMap::default();
-        for &(i, level) in &chosen {
+        for &fill_redirect::Planned { index: i, level, redirect } in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
                 continue;
             };
@@ -1005,22 +1028,26 @@ impl Host {
             if len == 0 {
                 return Err("nothing to read");
             }
-            let from = match held.get(&(src, len)) {
+            let read_src = redirect.map_or(src, |r| r.address);
+            let from = match held.get(&(read_src, len)) {
                 Some(from) => from.clone(),
                 None => {
-                    let from = holder(&writers, src, src + len)?;
-                    held.insert((src, len), from.clone());
+                    let from = holder(&writers, read_src, read_src + len)?;
+                    held.insert((read_src, len), from.clone());
                     from
                 }
             };
-            let place = (Arc::as_ptr(&from) as usize, src, len, level);
+            if let Some(r) = redirect {
+                fill_redirect::verify_redirect(runs, steps[r.placed], &from)?;
+            }
+            let place = (Arc::as_ptr(&from) as usize, read_src, len, level);
             let number = match places.get(&place) {
                 Some(&number) => number,
                 None => {
-                    if !mapped(src, src + len, &mut room) {
+                    if !mapped(read_src, read_src + len, &mut room) {
                         return Err("not all of what it reads is mapped");
                     }
-                    read_at.push(Place { from: place.0, src, len, level, slot: false, at: 0 });
+                    read_at.push(Place { from: place.0, src: read_src, len, level, slot: false, at: 0 });
                     read_from.push(from.clone());
                     places.insert(place, read_at.len() - 1);
                     read_at.len() - 1
@@ -1054,12 +1081,15 @@ impl Host {
                 },
             };
             ops.push(Op {
-                from: (from, src),
+                from: (from, read_src),
                 len,
                 at,
                 level,
                 to,
             });
+        }
+        if mapping.is_some_and(|before| before != crate::watch::changes()) {
+            return Err("title memory changed while checking redirected fills");
         }
         // Where each place's bytes go in the buffer between: places read by a
         // slot are constant buffer views, whose address must be on 256 bytes.
@@ -1149,6 +1179,7 @@ impl Host {
             }
         });
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
+        REDIRECTED.fetch_add(chosen.iter().filter(|p| p.redirect.is_some()).count() as u64, Ordering::Relaxed);
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
         DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
@@ -1157,7 +1188,7 @@ impl Host {
         spent.end();
         Ok(Some(Taken {
             own,
-            steps: chosen.iter().map(|&(i, _)| steps[i]).collect(),
+            steps: chosen.iter().map(|p| steps[p.index]).collect(),
             copied,
         }))
     }
@@ -1213,6 +1244,10 @@ fn count_refusal(why: &'static str) {
 pub(super) fn log(frames: f64) {
     if stage() == 0 {
         return;
+    }
+    if fill_redirect::enabled() {
+        let redirected = REDIRECTED.swap(0, Ordering::Relaxed) as f64 / frames;
+        tracing::info!("placed-copy GPU read-through per frame (VICTORY_PLACED_FILL_REDIRECT=1): {redirected:.2} fills redirected");
     }
     let refusals = std::mem::take(&mut *REFUSALS.lock().unwrap_or_else(|e| e.into_inner()));
     if !refusals.is_empty() {
@@ -1441,7 +1476,7 @@ mod tests {
     /// bytes behind it, not of what did ahead of it.
     #[test]
     fn copies_at_their_place_stand_in_the_way_of_what_is_behind_them() {
-        let placed = Does::Placed { dst: 2000, src: 3000, len: 64 };
+        let placed = Does::Placed { dst: 2000, src: 3000, len: 64, from_cpu: false };
         let behind = |does: &[Does]| {
             let mut found = None;
             let refused = plan(does, 2, true, &mut found);
@@ -1540,7 +1575,7 @@ mod tests {
         let fill = |src| Does::Fill { src, len: 0x100, asked: true, to: true };
         let mut does = vec![
             fill(0x1000),
-            Does::Placed { dst: 0x1000, src: 0x9000, len: 0x200 },
+            Does::Placed { dst: 0x1000, src: 0x9000, len: 0x200, from_cpu: false },
             fill(0x1080),
             fill(0x1180),
         ];
@@ -1555,18 +1590,18 @@ mod tests {
         assert!(plan(&does, 2, true, &mut None).is_ok());
         // A buffer copy between them that writes what the fill reads: left alone.
         let mut does = vec![
-            Does::Placed { dst: 0x1000, src: 0x9000, len: 0x200 },
+            Does::Placed { dst: 0x1000, src: 0x9000, len: 0x200, from_cpu: false },
             Does::Copy { dst: 0x1040, src: 0x5000, len: 0x80, asked: false },
             fill(0x1080),
         ];
         assert_eq!(read_behind_placed(&mut does, &[(0x1000, 0x1200)]), 0);
         // Nothing in the air writes any of it: the CPU's fill is right.
-        let mut does = vec![Does::Placed { dst: 0x1000, src: 0x9000, len: 0x200 }, Does::Fill { src: 0x1080, len: 0x100, asked: false, to: true }];
+        let mut does = vec![Does::Placed { dst: 0x1000, src: 0x9000, len: 0x200, from_cpu: false }, Does::Fill { src: 0x1080, len: 0x100, asked: false, to: true }];
         assert_eq!(read_behind_placed(&mut does, &[(0x4000, 0x5000)]), 0);
         // Two copies in a row: the bytes are followed back through both.
         let mut does = vec![
-            Does::Placed { dst: 0x9000, src: 0x7000, len: 0x200 },
-            Does::Placed { dst: 0x1000, src: 0x9000, len: 0x200 },
+            Does::Placed { dst: 0x9000, src: 0x7000, len: 0x200, from_cpu: false },
+            Does::Placed { dst: 0x1000, src: 0x9000, len: 0x200, from_cpu: false },
             fill(0x1080),
         ];
         assert_eq!(read_behind_placed(&mut does, &[(0x1000, 0x1200)]), 1);

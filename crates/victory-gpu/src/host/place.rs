@@ -57,11 +57,15 @@ pub(super) struct Placed {
     pub(super) len: usize,
     /// The destination's host copy.
     pub(super) shadow: std::sync::Arc<Shadow>,
+    /// Exact GPU source recorded by the copy, retained for opt-in read-through.
+    pub(super) source: Option<std::sync::Arc<Shadow>>,
     /// Upload memory the list copies from, to be given the source's bytes.
     from: Option<usize>,
 }
 
 impl Placed {
+    pub(super) fn reads_upload(&self) -> bool { self.from.is_some() }
+
     /// Whether flights that write `written` are waited for.
     pub(super) fn waits(&self, written: &[(usize, usize)]) -> Waits {
         let source = touches(written, self.src, self.src + self.len);
@@ -254,6 +258,7 @@ impl HostList {
             src,
             len,
             shadow: to,
+            source: if super::card_steps::fill_redirect_enabled() { own } else { None },
             from: scratch.map(|s| s.2 as usize),
         }));
         deferred.title_written();

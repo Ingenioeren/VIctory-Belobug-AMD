@@ -385,6 +385,26 @@ pub(crate) fn views_gone(at: usize, len: usize) {
     }
 }
 
+/// Whether any page has another title view, even beyond MANY_VIEWS.
+pub(crate) fn has_alias(start: usize, end: usize) -> bool {
+    has_alias_in(&views(), start, end)
+}
+
+fn has_alias_in(v: &Views, start: usize, end: usize) -> bool {
+    if start >= end || v.pages_twice == 0 {
+        return false;
+    }
+    let first = v.views.range(..=start).next_back()
+        .filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
+    v.views.range(first.unwrap_or(start)..end).any(|(&base, &(bytes, section, offset))| {
+        let page = start.max(base) & !(K64 - 1);
+        (page..end.min(base + bytes)).step_by(K64).any(|page| {
+            v.pages.get(&(section, offset + (page - base) as u64))
+                .is_some_and(|shown| shown.len() > 1)
+        })
+    })
+}
+
 /// The 64 KiB pages of `[start, end)` that the title shows at other
 /// addresses too, in address order, each with those; not the ones it shows
 /// in very many views (`crate::watch::MANY_VIEWS`).
@@ -1312,6 +1332,31 @@ pub(crate) fn tick() {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn read_through_rejects_aliases_even_when_too_many_to_enumerate() {
+        let at = 0x7_6000_0000usize;
+        let mut v = Views {
+            views: BTreeMap::from([(at, (2 * K64, 92, 4 * K64 as u64))]),
+            pages: BTreeMap::from([
+                ((92, 4 * K64 as u64), vec![at]),
+                ((92, 5 * K64 as u64), vec![at + K64, at + 8 * K64]),
+            ]),
+            pages_twice: 1,
+            sections: Vec::new(),
+            whole: Vec::new(),
+        };
+        assert!(!has_alias_in(&v, at, at + K64));
+        assert!(has_alias_in(&v, at + K64 - 1, at + K64 + 1));
+        assert!(has_alias_in(&v, at + K64 + 3, at + K64 + 7));
+        assert!(!has_alias_in(&v, at + 2 * K64, at + 3 * K64));
+        assert!(!has_alias_in(&v, at + K64, at + K64));
+        v.pages.insert((92, 5 * K64 as u64), (0..=crate::watch::MANY_VIEWS)
+            .map(|i| at + (i + 1) * K64).collect());
+        assert!(has_alias_in(&v, at + K64, at + 2 * K64));
+        v.pages_twice = 0;
+        assert!(!has_alias_in(&v, at, at + 2 * K64));
+    }
 
     /// Views as the runtime tells them: a range inside one view, or over
     /// views that continue each other in one section, is one run; over
