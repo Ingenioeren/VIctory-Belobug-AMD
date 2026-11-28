@@ -12,6 +12,10 @@
 //!   and `amd_fidelityfx_framegeneration_dx12.dll` (AMD's signed DLLs of the
 //!   FidelityFX SDK's `bin`; default: a `fidelityfx` folder beside our exe).
 //!
+//! `VICTORY_FSR_HUDLESS_RING=1`: dedicated three-slot RGBA8 snapshots of
+//! the Series S scene plane for HUD extraction (RAZDA4A-XEN 453597e).
+//! Off by default; waits for earlier SDK presents before reusing a slot.
+//!
 //! Anything missing (the folder, a signature, the swap chain) leaves our plain
 //! present as it was, with a warning in the log. Like DLSS Frame Generation,
 //! it needs the line of submissions (`VICTORY_THIN=1` or
@@ -30,6 +34,8 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
 use super::{Library, plan};
+
+mod hudless;
 
 const LOADER: &str = "amd_fidelityfx_loader_dx12.dll";
 const FRAMEGEN: &str = "amd_fidelityfx_framegeneration_dx12.dll";
@@ -287,6 +293,7 @@ struct Live {
     frame_id: u64,
     /// The frame generation context could not be made for these sizes.
     refused: Option<([u32; 2], [u32; 2])>,
+    hudless: hudless::Ring,
 }
 
 // SAFETY: FidelityFX contexts, used under the lock by one thread at a time.
@@ -436,7 +443,7 @@ pub(crate) fn swap_chain(
             return None;
         }
     };
-    *live() = Some(Live { swap_chain_context: context, swap_chain: swap_chain.as_raw(), framegen: None, frame_id: 0, refused: None });
+    *live() = Some(Live { swap_chain_context: context, swap_chain: swap_chain.as_raw(), framegen: None, frame_id: 0, refused: None, hudless: hudless::Ring::default() });
     SWAP_CHAIN.store(true, Release);
     // The colour without the interface is copied in front of the title's interface composite, as for DLSS
     // Frame Generation (`VICTORY_FRAMEGEN_HUDLESS=0`: not).
@@ -518,12 +525,13 @@ unsafe extern "C" fn generate(params: *mut Header, user: *mut c_void) -> u32 {
 pub(crate) fn before_present(
     device: &ID3D12Device,
     swap_chain: &IDXGISwapChain3,
-    list: &ID3D12GraphicsCommandList,
+    copy: &crate::host::HostList,
     size: [u32; 2],
     format: DXGI_FORMAT,
     base: (&ID3D12Resource, u32),
     two_planes: bool,
 ) {
+    let list = &copy.list;
     if !SWAP_CHAIN.load(Acquire) {
         return;
     }
@@ -537,7 +545,7 @@ pub(crate) fn before_present(
         None
     };
     // Of the back buffer's size only (FidelityFX compares the two pixel by pixel).
-    let hudless = hudless.filter(|(t, _)| {
+    let mut hudless = hudless.filter(|(t, _)| {
         // SAFETY: a live texture.
         let desc = unsafe { t.GetDesc() };
         let same = [desc.Width as u32, desc.Height] == size;
@@ -545,10 +553,6 @@ pub(crate) fn before_present(
             once!(warn, hudless = ?[desc.Width as u32, desc.Height], back_buffer = ?size, "FSR 3 frame generation: the colour without the interface is not the back buffer's size; the interface moves with the scene");
         }
         same
-    });
-    let hudless_format = hudless.as_ref().map_or(DXGI_FORMAT_UNKNOWN, |(t, _)| {
-        // SAFETY: a live texture.
-        unsafe { t.GetDesc() }.Format
     });
     let mut guard = live();
     let Some(live) = guard.as_mut() else { return };
@@ -560,9 +564,37 @@ pub(crate) fn before_present(
     }
     let wanted = super::framegen_wanted() != 0 && line;
     let fresh = if wanted { super::fresh_inputs() } else { None };
+    if two_planes && hudless::enabled() {
+        // The title may render into its base plane again while the proxy's
+        // present thread still reads it. Give the SDK a retained snapshot.
+        let proxy = &mut live.swap_chain_context;
+        hudless = if fresh.is_some() && super::hudless_wanted() {
+            hudless.and_then(|(source, state)| {
+                live.hudless.capture(device, copy, &source, D3D12_RESOURCE_STATES(state as i32), size, || {
+                    let mut wait = Header::new(DISPATCH_WAIT_FOR_PRESENTS_DX12);
+                    // SAFETY: the proxy is live; waits only for earlier
+                    // presents, before this list is sent or configured.
+                    let code = unsafe { (ffx.dispatch)(&mut **proxy, &raw mut wait) };
+                    if code != OK {
+                        once!(warn, code, "FSR 3 HUD-less ring: could not wait for earlier presents; slot kept");
+                    }
+                    code == OK
+                })
+            })
+        } else {
+            None
+        };
+    }
+    let hudless_format = hudless.as_ref().map_or(DXGI_FORMAT_UNKNOWN, |(t, _)| {
+        // SAFETY: a live texture.
+        unsafe { t.GetDesc() }.Format
+    });
     // The context, made at the first upscaling (its sizes are the title's)
     // and again when they change.
     if let Some(inputs) = &fresh {
+        // The prepare commands outlive these local references.
+        copy.keep(&inputs.depth.0);
+        copy.keep(&inputs.motion.0);
         let render = inputs.camera.render;
         let made_for = live.framegen.as_ref().map(|(_, s, r, f, flags, h)| (*s, *r, *f, *flags, *h));
         let flags = create_flags(&inputs.camera, format);
@@ -655,6 +687,9 @@ pub(crate) fn before_present(
         }
     }
     let on = prepared && wanted;
+    if let Some((texture, _)) = &hudless {
+        copy.keep(texture);
+    }
     let mut configure = ConfigureFrameGeneration {
         header: Header::new(CONFIGURE_FRAMEGENERATION),
         swap_chain: swap_chain.as_raw(),

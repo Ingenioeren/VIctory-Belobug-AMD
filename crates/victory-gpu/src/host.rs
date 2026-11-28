@@ -10383,7 +10383,7 @@ impl Host {
             crate::streamline::fsr::before_present(
                 &self.device,
                 &p.swap_chain,
-                list,
+                copy,
                 [width, height],
                 format,
                 (texture, state_u32),

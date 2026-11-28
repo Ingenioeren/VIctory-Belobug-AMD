@@ -19,11 +19,14 @@ pre.5 merge on, SCORE = 150 s to end of a 5-minute run. Compare like with like.
 | 60 | bd0734d | A/B: pre.5 merge reverted (code = 6ddc1d3), same switches, test save | 150 s-end, 5 min | 15.88 (6,424 draws/frame) | - (min report 12.6) | 63.7 | 37.9 | 15.08 / 42.5 | 3.29 | - | y | same indoor house scene as 59; merged 16.04 vs pre-merge 15.88: no pre.5 regression (gap 0.16 fps, inside noise); copying back 12.4 ms / 1.05 MB (relay thread, beside the submitting one); merge restored in iteration 61 |
 | 61 | fbff483 | merged pre.5 restored (revert of bd0734d), same switches, test save | 150 s-end, 5 min | 14.73 (6,769 draws/frame) | - (min report 11.4) | 68.6 | 41.7 | 17.91 / 44.7 | 2.98 | 24507 | y | same house scene, but movement reached the hallway/front door (7.7k draws at 270-300 s); merged 14.73 (61) / 16.04 (59) vs pre-merge 15.88 (60): merged-vs-merged spread 1.3 fps = noise level; textures 2.70 ms on merged (59: 2.59) vs 1.46 pre-merge -> bisect TEXTURES_IN_PC=0 next |
 | 62 | d9eac14 | bisect: VICTORY_TEXTURES_IN_PC=0 on merged, test save | 150 s-end, 5 min | 15.42 (6,663 draws/frame) | - (min report 12.8) | 65.5 | 38.7 | 15.74 / 44.5 | 2.90 | 24253 | y | textures 1.89 ms / 26.6 MB (merged with it on: 2.6-2.7, pre-merge 1.46); per 6,400 draws: 16.05 (62) vs 15.58 (61), 16.13 (59), 15.94 (60): all inside the ~1 fps noise, bisect stops, TEXTURES_IN_PC=0 kept (textures -0.8 ms); heap-view pass 16-18 ms a frame waited for at lists' close -> HEAP_VIEW_THREADS next |
-| 63 | bf10e0f | VICTORY_HEAP_VIEW_THREADS=8 (views pool 4 -> 8), test save | 150 s-end; actual 6.1 min | 14.55 (7,076 draws/frame) | - (min report 9.8) | 69.67 | 42.08 | 18.33 / 45.32 | 2.22 | 24137 | y | draw-normalised 16.08 vs 16.05 in 62: no throughput gain; heap-view slots 14.04 vs 16.83 ms, close wait 11.31 vs 12.90; textures 3.03 ms / 33.66 MB; copying back 12.00 ms / 0.87 MB; min free RAM 15134 MB; no new crash; job.env minutes=6/move=90 differs from requested 5 min/150 s movement |
+| 63 | bf10e0f | VICTORY_HEAP_VIEW_THREADS=8 (views pool 4 -> 8), test save | 150 s-end; actual 6.1 min | 14.55 (7,076 draws/frame) | - (min report 9.8) | 69.67 | 42.08 | 18.33 / 45.32 | 2.22 | 24137 | y | draw-normalised 16.08 vs 16.05 in 62: no throughput gain; heap-view slots 14.04 vs 16.83 ms, close wait 11.31 vs 12.90; textures 3.03 ms / 33.66 MB; copying back 12.00 ms / 0.87 MB; min free RAM 15134 MB; no new crash; 6.1 min exceeds requested 5; move=90 header alone is inconclusive (fl* jobs clamp movement to 150 s) |
+| 64 | 5877ab3 | required ten-minute heavy-save memory check; iteration 62 switches | 150 s-end, 10 min | 15.74 (6,054 draws/frame) | - (min report 12.3) | 64.15 | 38.53 | 16.97 / 42.77 | 2.83 | 24329 | y | world 39 s, time limit ~609 s; no new crash; early/late 7-8k-draw samples 13.93/14.20 fps; private RAM approaches plateau 24.3 GB, no sustained fps collapse; driver VRAM/nonlocal peaks unavailable |
 
-Next test: required ten-minute memory check at the restored heavy-scene save,
-using iteration 62's switches (omit HEAP_VIEW_THREADS to return to four).
-Compare early/late intervals at similar draw counts and report private RAM,
-free system RAM, copy/preparing cost and dropped draws. No new port retained:
-RAZDA4A-XEN 75333d7's raw descriptor patch was not validated on this driver;
-56c3080's Shadow::take compare/copy path has zero activity in this sample.
+Next test: VICTORY_FSR_HUDLESS_RING=1, adapted from RAZDA4A-XEN
+453597e; dedicated three-slot RGBA8 Series S colour capture with SDK waits
+before reuse/resize, disabled by default. Enable FSR_FRAMEGEN and FSR_RESET,
+omit OWN_UPSCALER (the launcher rejects it with FG); retain other switches.
+This measures the FG path at the heavy save for the first time, so an on/off
+ring follow-up on that same path is needed to isolate its cost. Native fps
+remains the score. SDK FG-on present counts do not establish actual generated
+frames displayed. Boat-cutscene validation remains outstanding at this save.
