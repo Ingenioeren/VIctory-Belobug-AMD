@@ -8224,6 +8224,7 @@ fn submit_split_line(frames: f64) {
 /// More of the preparing, per frame, for the frame-rate line (diagnostics).
 #[cfg(feature = "diagnostics")]
 fn split_line(frames: f64) {
+    crate::shadow::refresh_timing_line(frames);
     let e: Vec<f64> = crate::watch::early_asks().iter().map(|&n| n as f64 / frames).collect();
     let a: Vec<f64> = crate::watch::asks().iter().map(|&n| n as f64 / frames).collect();
     let pk: Vec<f64> = crate::watch::protects().iter().map(|&n| n as f64 / frames).collect();
