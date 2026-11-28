@@ -168,6 +168,9 @@ pub fn run(
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
+    if let Some(class) = victory_hle::modules::kernel::process_priority() {
+        println!("priority       {class} (VICTORY_PROCESS_PRIORITY)");
+    }
 
     // A 1440p output instead of the Series X's 4K one (`native_1440p`): the
     // patched image goes to a folder of its own, beside the stock one.

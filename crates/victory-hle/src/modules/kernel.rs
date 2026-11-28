@@ -434,6 +434,33 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
 
+/// The whole process's priority class (`VICTORY_PROCESS_PRIORITY=above`:
+/// above normal; `high`: high; not given: normal, as before). Every thread
+/// keeps its place relative to the others (the title's, our helpers', the
+/// driver's); only other programs' normal threads come after ours. Measured
+/// on an i7-12700KF with VICTORY_HOST_LOAD (fix-loop run 53): our process
+/// used ~49% of the machine, other programs 13.6% on average and up to 44%,
+/// and the slowest frames came with the busiest other programs (r 0.43 of
+/// ms/frame against their share). Returns the class set, if any.
+pub fn process_priority() -> Option<&'static str> {
+    use windows_sys::Win32::System::Threading::{
+        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, HIGH_PRIORITY_CLASS, SetPriorityClass,
+    };
+    let asked = std::env::var("VICTORY_PROCESS_PRIORITY").ok()?;
+    let (name, class) = match asked.trim() {
+        "above" => ("above normal", ABOVE_NORMAL_PRIORITY_CLASS),
+        "high" => ("high", HIGH_PRIORITY_CLASS),
+        other => {
+            tracing::warn!(asked = other, "VICTORY_PROCESS_PRIORITY: neither above nor high, left normal");
+            return None;
+        }
+    };
+    // SAFETY: the pseudo handle of this process.
+    let set = unsafe { SetPriorityClass(GetCurrentProcess(), class) } != 0;
+    tracing::info!(class = name, set, "the process's priority class (VICTORY_PROCESS_PRIORITY)");
+    set.then_some(name)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
