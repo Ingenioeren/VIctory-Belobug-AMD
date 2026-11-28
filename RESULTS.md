@@ -5,7 +5,7 @@ Rows before iteration 57's merge used >=320 s of a 10-minute run; from the
 pre.5 merge on, SCORE = 150 s to end of a 5-minute run. Compare like with like.
 1% lows: not yet in the log (per-frame times needed; to add).
 
-| iter | commit | change / switch | window | rendered fps | 1% low | ms/frame | preparing ms | copies ms / MB | GPU ms | peak private MB | stable | notes |
+| iter | commit | change / switch | window | rendered fps (draws/frame from 59 on) | 1% low | ms/frame | preparing ms | copies ms / MB | GPU ms | peak private MB | stable | notes |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | 51 | 9aa6c75 | GUARD_REST=1000 | >=320 s | 20.50 | - | 56.8 | 31.8 | - | 2.38 | 24943 | y | rolled back to 2000 |
 | 52 | 9aa6c75 | GUARD_REST=2000 | >=320 s | 21.94 | - | 46.2 | 28.1 | - | 3.59 | 24740 | y | |
@@ -15,4 +15,5 @@ pre.5 merge on, SCORE = 150 s to end of a 5-minute run. Compare like with like.
 | 56 | bfb55b4 | upload buffer call-site counter | >=320 s | 23.82 | - | 42.4 | 25.8 | 10.54 / 24.7 | 2.27 | 24582 | y | 150 s-end: 21.64 |
 | 57 | 6ddc1d3 | SCRATCH_SPARE_MB=1024 | >=320 s | 23.24 | - | 43.2 | 25.2 | 10.36 / 24.6 | 2.63 | ~24.6k | y | 150 s-end: 21.37; no gain, dropped |
 | 58 | b8c84a1 | merge foxhound 0.2.0-pre.5 (card-step join, TEXTURES_IN_PC on by default) | 150 s-end, 5 min | 19.81 | - | 51.7 | 27.6 | 11.18 / 26.9 | 5.76 | 25586 | y | new baseline; boat cutscene ran to ~285 s (A holds did not skip it), so the window is mostly cutscene (17-19 fps); play after 300 s 23.6-24.3 fps = pre-merge level; copying back 7.0 ms / 1.19 MB (not lower); list scratch chunks made 240k in 6 min (4x iter 56) |
-| 59 | 8f524fd | + SCRATCH_SPARE_MB=1024 on pre.5 | 150 s-end, 5 min | pending | - | | | | | | | |
+| 59 | 6cfc7b2 | + SCRATCH_SPARE_MB=1024 on pre.5; FIRST HEAVY-SCENE RUN (open world, Sebastian's live data at ~17:07) | 150 s-end, 5 min | 16.04 (6,438 draws/frame) | - (min report 10.9) | 65.3 | 38.9 | 16.64 / 43.4 | 3.33 | 24521 | y | heavy-scene baseline (not comparable with rows above); scratch chunks: 402 made in total, 482k spare takes (creations solved, fps not measurable vs light scene); copying back 12.1 ms / 1.0 MB; movement stayed inside a house |
+| 60 | bd0734d | A/B: pre.5 merge reverted (code = 6ddc1d3), same switches, test save | 150 s-end, 5 min | pending | | | | | | | | |
