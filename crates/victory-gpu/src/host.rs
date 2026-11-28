@@ -9436,9 +9436,12 @@ impl Host {
         }
     }
 
+    #[track_caller]
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        let _by_caller = upload_callers::Making::new(std::panic::Location::caller(), size);
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_UPLOAD,
             ..Default::default()
@@ -9487,6 +9490,81 @@ impl Host {
                 crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no upload buffer");
                 None
+            }
+        }
+    }
+}
+
+/// Diagnostics: which call sites make upload buffers, how many, how big and
+/// how long creation, residency and mapping took (summed over threads).
+/// Logged every [`upload_callers::EVERY`] creations, the busiest sites first:
+/// the sites worth pooling. Iteration 54/55 of the fix loop counted ~445k
+/// upload buffers in ten minutes (~235 GB) without knowing whose.
+#[cfg(feature = "diagnostics")]
+mod upload_callers {
+    use std::collections::HashMap;
+    use std::panic::Location;
+    use std::sync::Mutex;
+
+    pub(super) const EVERY: u64 = 20_000;
+
+    #[derive(Default, Clone, Copy)]
+    struct Site {
+        count: u64,
+        bytes: u64,
+        nanos: u64,
+        longest: u64,
+    }
+
+    static SITES: Mutex<Option<(HashMap<(&'static str, u32), Site>, u64)>> = Mutex::new(None);
+
+    pub(super) struct Making {
+        at: &'static Location<'static>,
+        size: u64,
+        since: std::time::Instant,
+    }
+
+    impl Making {
+        pub(super) fn new(at: &'static Location<'static>, size: u64) -> Self {
+            Self { at, size, since: std::time::Instant::now() }
+        }
+    }
+
+    impl Drop for Making {
+        fn drop(&mut self) {
+            let nanos = self.since.elapsed().as_nanos() as u64;
+            let report = {
+                let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+                let (map, total) = sites.get_or_insert_with(Default::default);
+                let site = map.entry((self.at.file(), self.at.line())).or_default();
+                site.count += 1;
+                site.bytes += self.size;
+                site.nanos += nanos;
+                site.longest = site.longest.max(nanos);
+                *total += 1;
+                (*total % EVERY == 0).then(|| {
+                    let mut all: Vec<_> = map.iter().map(|(k, v)| (*k, *v)).collect();
+                    all.sort_by_key(|(_, v)| std::cmp::Reverse(v.count));
+                    (*total, all)
+                })
+            };
+            if let Some((total, all)) = report {
+                let text = all
+                    .iter()
+                    .take(8)
+                    .map(|((file, line), v)| {
+                        format!(
+                            "{file}:{line} {} made, {:.0} MB, {:.1} ms in all ({:.3} ms each, the longest {:.1} ms)",
+                            v.count,
+                            v.bytes as f64 / 1e6,
+                            v.nanos as f64 / 1e6,
+                            v.nanos as f64 / 1e6 / v.count.max(1) as f64,
+                            v.longest as f64 / 1e6,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                tracing::info!("upload buffers made by call site, since the start: {total} in {} sites: {text}", all.len());
             }
         }
     }
