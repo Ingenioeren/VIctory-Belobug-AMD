@@ -1,4 +1,4 @@
-> **Branch `midrange-foxhound` of Ingenioeren/VIctory-Belobug-AMD:** foxhound with two changes for mid-range AMD cards. See [README-midrange.md](README-midrange.md).
+> **Branch `midrange-foxhound` of Ingenioeren/VIctory-Belobug-AMD:** foxhound 0.2.0-pre.5 with changes for mid-range AMD cards (RX 6750 XT: 23-25 fps in the prologue, 15-16 in the open world, no ghosting, optional AMD FSR 3 frame generation). See [README-midrange.md](README-midrange.md).
 
 # foxhound
 
