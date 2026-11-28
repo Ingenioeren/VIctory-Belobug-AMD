@@ -2380,7 +2380,31 @@ struct CardRange {
     picked: bool,
 }
 
+/// Logical bytes in completed card comparisons, and bytes in unflagged pieces.
+/// Repeated/overlapping ranges count again; these are not transfer byte counts.
+#[cfg(feature = "diagnostics")]
+static CARD_COMPARE_BYTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 impl CardPlan {
+    #[cfg(feature = "diagnostics")]
+    fn count_compared(&self, differs: &[u32]) {
+        let mut checked = 0u64;
+        let mut unchanged = 0u64;
+        for r in self.ranges.iter().filter(|r| r.compared && !r.picked) {
+            checked += u64::from(r.span.to - r.span.from);
+            for p in 0..r.span.pieces {
+                // Missing results are never evidence of unchanged bytes. Count
+                // the original compare, before suspect handling or fetch dedup.
+                if differs.get((r.at + p) as usize).is_some_and(|&d| !torn::flagged(d)) {
+                    let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                    unchanged += hi.saturating_sub(lo) as u64;
+                }
+            }
+        }
+        CARD_COMPARE_BYTES[0].fetch_add(checked, Ordering::Relaxed);
+        CARD_COMPARE_BYTES[1].fetch_add(unchanged, Ordering::Relaxed);
+    }
+
     /// `crate::picked` is told where what it looked at changed, by the
     /// compare's results.
     fn picked_found(&self, differs: &[u32]) {
@@ -4871,6 +4895,8 @@ impl Host {
             let mut seen = std::collections::HashSet::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
+                #[cfg(feature = "diagnostics")]
+                plan.count_compared(differs);
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
                     .iter()
@@ -5265,6 +5291,8 @@ impl Host {
         let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
         plan.picked_found(differs);
+        #[cfg(feature = "diagnostics")]
+        plan.count_compared(differs);
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
             for p in 0..r.span.pieces {
                 if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
@@ -9756,6 +9784,13 @@ impl Meter {
                 slow[2] as f64 / 1e3
             );
             if crate::shadow::cards() {
+                let [checked, unchanged] = CARD_COMPARE_BYTES.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                tracing::info!(
+                    "completed card comparisons per frame: {:.2} MB checked, {:.2} MB in unchanged pieces \
+                     (logical ranges, overlaps counted; excludes untested and diagnostic picked ranges)",
+                    checked as f64 / frames / 1e6,
+                    unchanged as f64 / frames / 1e6,
+                );
                 let per_frame = |i: usize| card[i] as f64 / frames;
                 tracing::info!(
                     "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \

@@ -535,16 +535,16 @@ pub(crate) fn process_memory() -> (u64, u64) {
     (c.WorkingSetSize as u64, c.PagefileUsage as u64)
 }
 
-/// The PC's memory in bytes: physical memory free, and what is left to
+/// The PC's memory in bytes: physical memory free, total, and what is left to
 /// commit.
-fn system_memory() -> (u64, u64) {
+fn system_memory() -> (u64, u64, u64) {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     unsafe { GlobalMemoryStatusEx(&mut m) };
-    (m.ullAvailPhys, m.ullAvailPageFile)
+    (m.ullAvailPhys, m.ullTotalPhys, m.ullAvailPageFile)
 }
 
 /// Whether the address space is walked for the memory map line
@@ -746,7 +746,7 @@ fn log_memory() {
     use std::sync::atomic::Ordering::Relaxed;
     let mb = |v: u64| v as f64 / (1 << 20) as f64;
     let (working, private) = process_memory();
-    let (free, left) = system_memory();
+    let (free, total, left) = system_memory();
     let copies = crate::shadow::memory();
     let staged = crate::texture::memory();
     let textures = [0, 1].map(|i| crate::resource::HOST_TEXTURES[i].load(Relaxed));
@@ -840,6 +840,11 @@ fn log_memory() {
         stagings[0],
         mb(stagings[1]),
         mb(windows[2]),
+    );
+    tracing::info!(
+        "physical memory: {:.0} MiB total, {:.0} MiB free",
+        mb(total),
+        mb(free),
     );
     tracing::info!(
         "memory: {:.0} MB private ({:.0} MB of it in memory; the PC has {:.0} MB free and {:.0} MB \
