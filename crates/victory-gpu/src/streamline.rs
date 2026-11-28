@@ -102,8 +102,14 @@ impl Asked {
             Some(name) => Mode::from_name(&name).ok_or_else(|| {
                 format!("VICTORY_DLSS_MODE={name}: not one of dlaa, quality, balanced, performance, ultraperformance")
             })?,
-            // Frame generation alone keeps the scene at the output's size.
-            None if (framegen || fsr_framegen) && !on("VICTORY_DLSS") => Mode::Dlaa,
+            // DLSS Frame Generation alone keeps the scene at the output's
+            // size (DLSS takes the title's upscalings at DLAA).
+            None if framegen && !on("VICTORY_DLSS") => Mode::Dlaa,
+            // FSR 3 frame generation without DLSS leaves the upscaling to the
+            // title's own FSR4, whose shipping tables are the Series S's
+            // (1280x720 in, 1080p out): the stock scale. At DLAA (1080p in)
+            // the title broke at its init on an RX 6750 XT (int3 in the title
+            // at frame 0, 5 s in, run 20261128-005801).
             None => Mode::Quality,
         };
         let preset = match var("VICTORY_DLSS_PRESET") {
