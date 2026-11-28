@@ -8262,7 +8262,7 @@ fn split_line(frames: f64) {
     );
     let per_call = |kind: usize| if pk[kind * 3] > 0.0 { pk[kind * 3 + 2] / pk[kind * 3] / 1e3 } else { 0.0 };
     tracing::info!(
-        "protection changes per frame, all threads: guarding at askings {:.0} calls, {:.0} blocks, {:.2} ms ({:.1} us a call);          other views of their pages {:.0} calls, {:.2} ms ({:.1} us a call); opened for write faults {:.0}, {:.2} ms ({:.1} us a          call); given back write access {:.0} calls, {:.0} blocks, {:.2} ms ({:.1} us a call)",
+        "protection changes per frame, all threads: guarding at askings {:.0} calls, {:.0} blocks, {:.2} ms ({:.1} us a call);          other views of their pages {:.0} calls, {:.2} ms ({:.1} us a call); opened for write faults {:.0}, {:.2} ms ({:.1} us a          call; {:.2} ms of it the protection itself, {:.2} ms waiting for the opened list's lock); given back write access {:.0} calls, {:.0} blocks, {:.2} ms ({:.1} us a call)",
         pk[0],
         pk[1],
         pk[2] / 1e6,
@@ -8273,6 +8273,8 @@ fn split_line(frames: f64) {
         pk[6],
         pk[8] / 1e6,
         per_call(2),
+        pk[12] / 1e6,
+        pk[13] / 1e6,
         pk[9],
         pk[10],
         pk[11] / 1e6,

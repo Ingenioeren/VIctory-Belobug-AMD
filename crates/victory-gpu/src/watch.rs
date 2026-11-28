@@ -1153,9 +1153,18 @@ fn open_unlocked(block: usize) -> bool {
     }
     #[cfg(feature = "diagnostics")]
     let told = others.len();
+    #[cfg(feature = "diagnostics")]
+    let protected = at.elapsed().as_nanos() as u64;
     // After the protection: who settles it may let the block be guarded again.
     {
+        #[cfg(feature = "diagnostics")]
+        let waiting = std::time::Instant::now();
         let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "diagnostics")]
+        {
+            PROTECTS[12].fetch_add(protected, Relaxed);
+            PROTECTS[13].fetch_add(waiting.elapsed().as_nanos() as u64, Relaxed);
+        }
         opened.push(Opened { block, at, others, hot: hot() });
         TO_SETTLE.store(opened.len(), SeqCst);
     }
@@ -1466,8 +1475,11 @@ fn tally(what: usize, n: u64) {
 /// for a write fault without the lock ([`open_unlocked`]) and giving write
 /// access back under it ([`unguard`]). Which of these the 12 ms a frame of
 /// "changing protections" (all threads) is, and how long one call takes.
+/// Then, of the write-fault openings' nanoseconds: in `VirtualProtect`
+/// itself, and waiting for the [`OPENED`] list's lock (both were in the
+/// 40-49 microseconds an opening of iteration 22).
 #[cfg(feature = "diagnostics")]
-static PROTECTS: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+static PROTECTS: [std::sync::atomic::AtomicU64; 14] = [const { std::sync::atomic::AtomicU64::new(0) }; 14];
 
 #[cfg(feature = "diagnostics")]
 thread_local! {
@@ -1488,7 +1500,7 @@ fn protect_tally(kind: usize, blocks: u64, ns: u64) {
 
 /// [`PROTECTS`], taken.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn protects() -> [u64; 12] {
+pub(crate) fn protects() -> [u64; 14] {
     std::array::from_fn(|i| PROTECTS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
